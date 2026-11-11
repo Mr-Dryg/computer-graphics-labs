@@ -54,6 +54,12 @@ FetchContent_Declare(
 	GIT_TAG 1.0.3
 )
 
+FetchContent_Declare(
+	stb
+	GIT_REPOSITORY https://github.com/nothings/stb.git
+	GIT_TAG 4e9b368bfc071e97206ea5c6adba68dd0cbf8897
+)
+
 find_package(Vulkan REQUIRED)
 
 set(GLFW_LIBRARY_TYPE STATIC)
@@ -67,6 +73,7 @@ FetchContent_MakeAvailable(
 	VulkanMemoryAllocator
 	imgui
 	glm
+	stb
 )
 
 target_link_libraries(${PROJECT_NAME} PRIVATE
@@ -81,6 +88,7 @@ target_include_directories(${PROJECT_NAME} PRIVATE
 	${imgui_SOURCE_DIR}
 	${imgui_SOURCE_DIR}/backends
 	${glm_SOURCE_DIR}
+	${stb_SOURCE_DIR}
 )
 target_sources(${PROJECT_NAME} PRIVATE
 	${imgui_SOURCE_DIR}/backends/imgui_impl_glfw.cpp
@@ -116,6 +124,8 @@ if(GLSLC_FOUND)
 	compile_shader(scene.frag)
 	compile_shader(unlit.vert)
 	compile_shader(unlit.frag)
+	compile_shader(picture.vert)
+	compile_shader(picture.frag)
 
 	add_custom_target(shaders DEPENDS ${_SHADER_BINARIES})
 	add_dependencies(${PROJECT_NAME} shaders)

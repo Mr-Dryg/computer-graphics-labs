@@ -2,6 +2,7 @@
 
 layout(location = 0) in vec3 worldPosition;
 layout(location = 1) in vec3 worldNormal;
+layout(location = 2) in vec2 inUV;
 
 // Точечный источник: xyz — позиция, w — радиус действия;
 // rgb — цвет, w — интенсивность.
@@ -46,6 +47,10 @@ layout(set = 1, binding = 0) uniform ModelBlock {
 	vec4 specular;
 } modelBlock;
 
+// Альбедо модели берётся из текстуры: кортеж изображение-сэмплер привязан
+// в наборе дескрипторов модели рядом с uniform-буфером свойств.
+layout(set = 1, binding = 1) uniform sampler2D albedoTexture;
+
 layout(location = 0) out vec4 outColor;
 
 // Затухание по закону обратных квадратов с мягким срезом у границы радиуса.
@@ -76,7 +81,9 @@ vec3 blinnPhong(vec3 normal, vec3 viewDir, vec3 lightDir, vec3 lightColor,
 void main() {
 	const vec3 normal = normalize(worldNormal);
 	const vec3 viewDir = normalize(sceneBlock.cameraPosition.xyz - worldPosition);
-	const vec3 albedo = modelBlock.albedo.rgb;
+	// Альбедо из текстуры, умноженное на тон материала: тон по умолчанию
+	// белый, поэтому текстура видна без искажения цвета.
+	const vec3 albedo = texture(albedoTexture, inUV).rgb * modelBlock.albedo.rgb;
 	const vec3 specularColor = modelBlock.specular.rgb;
 	const float shininess = modelBlock.specular.a;
 

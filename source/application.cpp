@@ -3,12 +3,14 @@
 #include "vulkan/vulkan_core.h"
 
 #include <imgui.h>
+#include <stb_image.h>
 
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <numbers>
@@ -40,10 +42,12 @@ using application::SpotLight;
 // Базовые типы
 // ---------------------------------------------------------------------------
 
-// Вершина: позиция и процедурно вычисленная нормаль грани.
+// Вершина: позиция, процедурно вычисленная нормаль грани и текстурные
+// координаты.
 struct Vertex {
 	float position[3];
 	float normal[3];
+	float uv[2];
 };
 
 // Буфер, к памяти которого CPU имеет прямой доступ.
@@ -54,9 +58,34 @@ struct HostBuffer {
 	VkDeviceSize capacity = 0;
 };
 
-// Геометрия объекта: вершины хранятся подряд, отрисовка идёт без индексов.
+// Буфер в VRAM: заполняется копированием из staging-буфера командами GPU.
+struct DeviceBuffer {
+	VkBuffer buffer = VK_NULL_HANDLE;
+	VmaAllocation allocation{};
+	VkDeviceSize capacity = 0;
+};
+
+// Текстура: изображение в VRAM, представление и сэмплер. Изображение
+// загружается из файла, копируется через staging-буфер и получает
+// цепочку мипмапов.
+struct Texture {
+	VkImage image = VK_NULL_HANDLE;
+	VmaAllocation allocation{};
+	VkImageView view = VK_NULL_HANDLE;
+	VkSampler sampler = VK_NULL_HANDLE;
+	uint32_t mipLevels = 1;
+};
+
+// Материал с текстурой: набор дескрипторов модели, в который привязан
+// динамический uniform-буфер свойств и кортеж изображение-сэмплер.
+struct TexturedMaterial {
+	VkDescriptorSet descriptorSet = VK_NULL_HANDLE;
+	std::string name;
+};
+
+// Геометрия объекта: вершины хранятся в VRAM, отрисовка идёт без индексов.
 struct Mesh {
-	HostBuffer buffer;
+	DeviceBuffer buffer;
 	uint32_t vertexCount = 0;
 };
 
@@ -93,11 +122,19 @@ struct GpuSpotLight {
 	glm::vec4 innerCos;
 };
 
+// Push-константы эффекта картины: включение анаглифа, время, сила и
+// амплитуда пульсации смещения глаз. Раскладка совпадает с EffectBlock
+// в picture.frag.
+struct GpuEffectPush {
+	glm::vec4 anaglyph;
+};
+
 // Раскладки структур должны совпадать с раскладкой в шейдерах.
 static_assert(sizeof(GpuSceneBlock) == 144, "раскладка SceneBlock разошлась с шейдером");
 static_assert(sizeof(GpuModelBlock) == 160, "раскладка ModelBlock разошлась с шейдером");
 static_assert(sizeof(GpuPointLight) == 32, "раскладка PointLight разошлась с шейдером");
 static_assert(sizeof(GpuSpotLight) == 64, "раскладка SpotLight разошлась с шейдером");
+static_assert(sizeof(GpuEffectPush) == 16, "раскладка EffectBlock разошлась с шейдером");
 
 // ---------------------------------------------------------------------------
 // Параметры сцены
@@ -106,6 +143,12 @@ static_assert(sizeof(GpuSpotLight) == 64, "раскладка SpotLight разо
 // Число слотов под модели в общем uniform-буфере: каждый слот хранит
 // матрицу трансформации и материал одного объекта.
 constexpr uint32_t maxModelSlots = 128;
+
+// Максимальное число материалов (наборов дескрипторов с текстурами).
+constexpr uint32_t maxMaterials = 32;
+
+// Папка с текстурами, загружаемыми при старте.
+constexpr char texturesDirectory[] = "assets/textures";
 
 // Габариты сцены.
 constexpr float floorHalfSize = 14.0f;
@@ -128,13 +171,33 @@ struct SceneState {
 	float directionalYawDegrees{0.0f};
 	float directionalPitchDegrees{55.0f};
 
-	// Материалы объектов по модели Блинна-Фонга.
-	Material pyramidMaterial;
+	// Материалы объектов по модели Блинна-Фонга. Альбедо работает как тон
+	// поверх текстуры: белый тон оставляет текстуру без искажений.
+	Material pyramidMaterial{ glm::vec3{ 1.0f, 1.0f, 1.0f } };
 
 	// Пол чуть темнее и холоднее, чтобы его освещение читалось иначе,
 	// чем освещение пирамиды.
-	Material floorMaterial{ glm::vec3{ 0.32f, 0.34f, 0.38f },
+	Material floorMaterial{ glm::vec3{ 0.85f, 0.87f, 0.9f },
 	                        glm::vec3{ 0.15f, 0.15f, 0.16f }, 24.0f };
+
+	// Материал стены.
+	Material wallMaterial{ glm::vec3{ 0.95f, 0.95f, 0.95f },
+	                       glm::vec3{ 0.2f, 0.2f, 0.2f }, 16.0f };
+
+	// Материал картины: тон почти белый, анаглиф включается push-константой.
+	Material pictureMaterial{ glm::vec3{ 1.0f, 1.0f, 1.0f },
+	                          glm::vec3{ 0.1f, 0.1f, 0.1f }, 8.0f };
+
+	// Выбранные индексы текстур в списке загруженных.
+	int pyramidTextureIndex = 0;
+	int floorTextureIndex = 0;
+	int wallTextureIndex = 0;
+	int pictureTextureIndex = 0;
+
+	// Анаглифное сэмплирование картины: включается push-константой.
+	bool pictureAnaglyphEnabled = true;
+	float anaglyphStrength = 0.02f;
+	float anaglyphPulse = 0.8f;
 
 	// Визуализация источников света.
 	bool showLightVisualization{true};
@@ -169,13 +232,14 @@ void pushTriangle(std::vector<Vertex>& out, const glm::vec3& a, const glm::vec3&
                   const glm::vec3& c) {
 	const glm::vec3 normal = faceNormal(a, b, c);
 
-	out.push_back(Vertex{ {a.x, a.y, a.z}, {normal.x, normal.y, normal.z} });
-	out.push_back(Vertex{ {b.x, b.y, b.z}, {normal.x, normal.y, normal.z} });
-	out.push_back(Vertex{ {c.x, c.y, c.z}, {normal.x, normal.y, normal.z} });
+	out.push_back(Vertex{ {a.x, a.y, a.z}, {normal.x, normal.y, normal.z}, {0.0f, 0.0f} });
+	out.push_back(Vertex{ {b.x, b.y, b.z}, {normal.x, normal.y, normal.z}, {0.0f, 0.0f} });
+	out.push_back(Vertex{ {c.x, c.y, c.z}, {normal.x, normal.y, normal.z}, {0.0f, 0.0f} });
 }
 
 // Квад: origin — угол, u и v — стороны. Наружная нормаль получается, если
-// cross(u, v) направлен внутрь фигуры.
+// cross(u, v) направлен внутрь фигуры. Текстурные координаты натягивают
+// текстуру на квад целиком: (0,0) в углу origin, (1,1) в противоположном.
 void pushQuad(std::vector<Vertex>& out, const glm::vec3& origin, const glm::vec3& u,
               const glm::vec3& v) {
 	const glm::vec3 p0 = origin;
@@ -183,12 +247,20 @@ void pushQuad(std::vector<Vertex>& out, const glm::vec3& origin, const glm::vec3
 	const glm::vec3 p2 = origin + u + v;
 	const glm::vec3 p3 = origin + v;
 
-	pushTriangle(out, p0, p1, p2);
-	pushTriangle(out, p0, p2, p3);
+	const glm::vec3 normal = faceNormal(p0, p1, p2);
+
+	out.push_back(Vertex{ {p0.x, p0.y, p0.z}, {normal.x, normal.y, normal.z}, {0.0f, 0.0f} });
+	out.push_back(Vertex{ {p1.x, p1.y, p1.z}, {normal.x, normal.y, normal.z}, {1.0f, 0.0f} });
+	out.push_back(Vertex{ {p2.x, p2.y, p2.z}, {normal.x, normal.y, normal.z}, {1.0f, 1.0f} });
+	out.push_back(Vertex{ {p3.x, p3.y, p3.z}, {normal.x, normal.y, normal.z}, {0.0f, 1.0f} });
+	out.push_back(Vertex{ {p0.x, p0.y, p0.z}, {normal.x, normal.y, normal.z}, {0.0f, 0.0f} });
+	out.push_back(Vertex{ {p2.x, p2.y, p2.z}, {normal.x, normal.y, normal.z}, {1.0f, 1.0f} });
 }
 
 // Пирамида из лабораторной №1: четыре боковые грани и дно. Порядок обхода
-// вершин совпадает с индексным буфером из лабораторной №1.
+// вершин совпадает с индексным буфером из лабораторной №1. Текстурные
+// координаты боковых граней натягивают текстуру на треугольник: основание
+// грани — нижний край текстуры, вершина пирамиды — верхний.
 std::vector<Vertex> makePyramid(float halfSize, float height) {
 	const glm::vec3 v0{ halfSize, -halfSize, halfSize };
 	const glm::vec3 v1{ halfSize, -halfSize, -halfSize };
@@ -196,27 +268,116 @@ std::vector<Vertex> makePyramid(float halfSize, float height) {
 	const glm::vec3 v3{ -halfSize, -halfSize, halfSize };
 	const glm::vec3 v4{ 0.0f, height - halfSize, 0.0f };
 
-	std::vector<Vertex> vertices;
-	vertices.reserve(15);
+	const glm::vec2 t0{ 0.0f, 0.0f };
+	const glm::vec2 t1{ 1.0f, 0.0f };
+	const glm::vec2 t2{ 0.5f, 1.0f };
 
-	pushTriangle(vertices, v4, v0, v3);
-	pushTriangle(vertices, v4, v1, v0);
-	pushTriangle(vertices, v4, v2, v1);
-	pushTriangle(vertices, v4, v3, v2);
-	pushTriangle(vertices, v1, v2, v0);
-	pushTriangle(vertices, v2, v3, v0);
+	std::vector<Vertex> vertices;
+	vertices.reserve(18);
+
+	auto pushTexturedTriangle = [&vertices](const glm::vec3& a, const glm::vec3& b,
+	                                        const glm::vec3& c, const glm::vec2& ta,
+	                                        const glm::vec2& tb, const glm::vec2& tc) {
+		const glm::vec3 normal = faceNormal(a, b, c);
+
+		vertices.push_back(
+			Vertex{ {a.x, a.y, a.z}, {normal.x, normal.y, normal.z}, {ta.x, ta.y} });
+		vertices.push_back(
+			Vertex{ {b.x, b.y, b.z}, {normal.x, normal.y, normal.z}, {tb.x, tb.y} });
+		vertices.push_back(
+			Vertex{ {c.x, c.y, c.z}, {normal.x, normal.y, normal.z}, {tc.x, tc.y} });
+	};
+
+	pushTexturedTriangle(v4, v0, v3, t2, t0, t1);
+	pushTexturedTriangle(v4, v1, v0, t2, t0, t1);
+	pushTexturedTriangle(v4, v2, v1, t2, t0, t1);
+	pushTexturedTriangle(v4, v3, v2, t2, t0, t1);
+	pushTexturedTriangle(v1, v2, v0, t0, t1, t1);
+	pushTexturedTriangle(v2, v3, v0, t0, t1, t1);
 
 	return vertices;
 }
 
-// Пол: квад в плоскости XZ с нормалью вверх.
-std::vector<Vertex> makeFloor(float halfSize) {
+// Пол: квад в плоскости XZ с нормалью вверх. Текстура тайлится по мировым
+// координатам: масштаб задаёт, сколько раз она повторится на всю площадь.
+std::vector<Vertex> makeFloor(float halfSize, float textureRepeat) {
 	std::vector<Vertex> vertices;
 	vertices.reserve(6);
 
-	pushQuad(vertices, glm::vec3{ -halfSize, 0.0f, -halfSize },
-	         glm::vec3{ 2.0f * halfSize, 0.0f, 0.0f },
-	         glm::vec3{ 0.0f, 0.0f, 2.0f * halfSize });
+	const glm::vec3 origin{ -halfSize, 0.0f, -halfSize };
+	const glm::vec3 u{ 2.0f * halfSize, 0.0f, 0.0f };
+	const glm::vec3 v{ 0.0f, 0.0f, 2.0f * halfSize };
+
+	const glm::vec3 p0 = origin;
+	const glm::vec3 p1 = origin + u;
+	const glm::vec3 p2 = origin + u + v;
+	const glm::vec3 p3 = origin + v;
+
+	const glm::vec3 normal{ 0.0f, 1.0f, 0.0f };
+	const float repeat = textureRepeat;
+
+	vertices.push_back(Vertex{ {p0.x, p0.y, p0.z}, {normal.x, normal.y, normal.z}, {0.0f, 0.0f} });
+	vertices.push_back(Vertex{ {p1.x, p1.y, p1.z}, {normal.x, normal.y, normal.z}, {repeat, 0.0f} });
+	vertices.push_back(Vertex{ {p2.x, p2.y, p2.z}, {normal.x, normal.y, normal.z}, {repeat, repeat} });
+	vertices.push_back(Vertex{ {p3.x, p3.y, p3.z}, {normal.x, normal.y, normal.z}, {0.0f, repeat} });
+	vertices.push_back(Vertex{ {p0.x, p0.y, p0.z}, {normal.x, normal.y, normal.z}, {0.0f, 0.0f} });
+	vertices.push_back(Vertex{ {p2.x, p2.y, p2.z}, {normal.x, normal.y, normal.z}, {repeat, repeat} });
+
+	return vertices;
+}
+
+// Стена: вертикальный квад в плоскости XY, нормаль направлена к камере (+Z).
+// Текстура тайлится по ширине и высоте стены. Порядок обхода выбран так,
+// чтобы нормаль грани смотрела на камеру: иначе грань отсекается как задняя.
+std::vector<Vertex> makeWall(float halfWidth, float height, float textureRepeatX,
+                             float textureRepeatY) {
+	std::vector<Vertex> vertices;
+	vertices.reserve(6);
+
+	const glm::vec3 origin{ -halfWidth, 0.0f, 0.0f };
+	const glm::vec3 u{ 2.0f * halfWidth, 0.0f, 0.0f };
+	const glm::vec3 v{ 0.0f, height, 0.0f };
+
+	const glm::vec3 p0 = origin;
+	const glm::vec3 p1 = origin + u;
+	const glm::vec3 p2 = origin + u + v;
+	const glm::vec3 p3 = origin + v;
+
+	const glm::vec3 normal{ 0.0f, 0.0f, 1.0f };
+
+	vertices.push_back(Vertex{ {p0.x, p0.y, p0.z}, {normal.x, normal.y, normal.z}, {0.0f, textureRepeatY} });
+	vertices.push_back(Vertex{ {p2.x, p2.y, p2.z}, {normal.x, normal.y, normal.z}, {textureRepeatX, 0.0f} });
+	vertices.push_back(Vertex{ {p1.x, p1.y, p1.z}, {normal.x, normal.y, normal.z}, {textureRepeatX, textureRepeatY} });
+	vertices.push_back(Vertex{ {p0.x, p0.y, p0.z}, {normal.x, normal.y, normal.z}, {0.0f, textureRepeatY} });
+	vertices.push_back(Vertex{ {p3.x, p3.y, p3.z}, {normal.x, normal.y, normal.z}, {0.0f, 0.0f} });
+	vertices.push_back(Vertex{ {p2.x, p2.y, p2.z}, {normal.x, normal.y, normal.z}, {textureRepeatX, 0.0f} });
+
+	return vertices;
+}
+
+// Картина: прямоугольный квад на стене, текстура натянута целиком.
+// Порядок обхода совпадает со стеной: нормаль смотрит на камеру.
+std::vector<Vertex> makePicture(float halfWidth, float height) {
+	std::vector<Vertex> vertices;
+	vertices.reserve(6);
+
+	const glm::vec3 origin{ -halfWidth, 0.0f, 0.0f };
+	const glm::vec3 u{ 2.0f * halfWidth, 0.0f, 0.0f };
+	const glm::vec3 v{ 0.0f, height, 0.0f };
+
+	const glm::vec3 p0 = origin;
+	const glm::vec3 p1 = origin + u;
+	const glm::vec3 p2 = origin + u + v;
+	const glm::vec3 p3 = origin + v;
+
+	const glm::vec3 normal{ 0.0f, 0.0f, 1.0f };
+
+	vertices.push_back(Vertex{ {p0.x, p0.y, p0.z}, {normal.x, normal.y, normal.z}, {0.0f, 1.0f} });
+	vertices.push_back(Vertex{ {p2.x, p2.y, p2.z}, {normal.x, normal.y, normal.z}, {1.0f, 0.0f} });
+	vertices.push_back(Vertex{ {p1.x, p1.y, p1.z}, {normal.x, normal.y, normal.z}, {1.0f, 1.0f} });
+	vertices.push_back(Vertex{ {p0.x, p0.y, p0.z}, {normal.x, normal.y, normal.z}, {0.0f, 1.0f} });
+	vertices.push_back(Vertex{ {p3.x, p3.y, p3.z}, {normal.x, normal.y, normal.z}, {0.0f, 0.0f} });
+	vertices.push_back(Vertex{ {p2.x, p2.y, p2.z}, {normal.x, normal.y, normal.z}, {1.0f, 0.0f} });
 
 	return vertices;
 }
@@ -245,7 +406,8 @@ std::vector<Vertex> makeCube() {
 }
 
 // Конус с вершиной в начале координат и осью вдоль +Z: используется для
-// визуализации направления и угла прожекторного источника.
+// визуализации направления и угла прожекторного источника. Текстурные
+// координаты не используются: фигуры визуализации рисуются без текстур.
 std::vector<Vertex> makeCone(int segments) {
 	std::vector<Vertex> vertices;
 	vertices.reserve(static_cast<size_t>(segments) * 6);
@@ -272,6 +434,8 @@ std::vector<Vertex> makeCone(int segments) {
 
 Mesh pyramidMesh;
 Mesh floorMesh;
+Mesh wallMesh;
+Mesh pictureMesh;
 Mesh cubeMesh;
 Mesh coneMesh;
 
@@ -279,10 +443,10 @@ VkDescriptorPool descriptorPool;
 VkDescriptorSetLayout sceneSetLayout;
 VkDescriptorSetLayout modelSetLayout;
 VkDescriptorSet sceneDescriptorSet;
-VkDescriptorSet modelDescriptorSet;
 
 VkPipelineLayout pipelineLayout;
 VkPipeline scenePipeline;
+VkPipeline picturePipeline;
 VkPipeline unlitPipeline;
 VkPipeline unlitBlendPipeline;
 
@@ -290,6 +454,19 @@ HostBuffer sceneUniformBuffer;
 HostBuffer modelUniformBuffer;
 HostBuffer pointLightBuffer;
 HostBuffer spotLightBuffer;
+
+// Одноразовый command pool: команды копирования в VRAM выполняются и
+// завершаются до входа в основной цикл.
+VkCommandPool transferCommandPool = VK_NULL_HANDLE;
+
+// Загруженные текстуры и материалы. Каждый материал — свой набор
+// дескрипторов с кортежем изображение-сэмплер.
+std::vector<Texture> textures;
+std::vector<TexturedMaterial> materials;
+
+// Резервный материал для объектов без текстуры (фигуры визуализации
+// источников): набор дескрипторов с той же раскладкой, что у материалов.
+VkDescriptorSet fallbackMaterialSet = VK_NULL_HANDLE;
 
 // Шаг между слотами общего буфера моделей. Динамическое смещение
 // дескриптора должно быть кратно ограничению драйвера, поэтому шаг
@@ -340,6 +517,7 @@ VkShaderModule createShaderModule(const std::vector<char>& shaderCode) {
 // данные копируются в отображённую память.
 bool createHostBuffer(VkDeviceSize size, VkBufferUsageFlags usage, const void* data,
                       HostBuffer& out) {
+	(void)data;
 	const VkBufferCreateInfo bufferInfo{
 		.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
 		.size = size,
@@ -369,13 +547,7 @@ bool createHostBuffer(VkDeviceSize size, VkBufferUsageFlags usage, const void* d
 	}
 
 	// Память отображена постоянно: uniform и storage буферы обновляются
-	// каждый кадр, а HOST_COHERENT не требует ручного flush.
-	std::memset(out.mapped, 0, static_cast<size_t>(size));
-
-	if (data != nullptr) {
-		std::memcpy(out.mapped, data, static_cast<size_t>(size));
-	}
-
+	// каждый кадр, а HOST_COHERENT избавляет от явных сбросов кэша.
 	return true;
 }
 
@@ -395,19 +567,451 @@ void destroyHostBuffer(HostBuffer& buffer) {
 	buffer.capacity = 0;
 }
 
+// Буфер в VRAM: память DEVICE_LOCAL, данные попадают туда копированием
+// из staging-буфера командами GPU.
+bool createDeviceBuffer(VkDeviceSize size, VkBufferUsageFlags usage, const void* data,
+                        DeviceBuffer& out) {
+	const VkBufferCreateInfo bufferInfo{
+		.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+		.size = size,
+		.usage = usage | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+		.sharingMode = VK_SHARING_MODE_EXCLUSIVE
+	};
+
+	const VmaAllocationCreateInfo allocInfo{
+		.usage = VMA_MEMORY_USAGE_GPU_ONLY
+	};
+
+	if (vmaCreateBuffer(context.allocator, &bufferInfo, &allocInfo, &out.buffer,
+	                    &out.allocation, nullptr) != VK_SUCCESS) {
+		std::cerr << "Failed to allocate device buffer\n";
+		return false;
+	}
+
+	out.capacity = size;
+
+	// Staging-буфер: HOST_VISIBLE, служит источником для копирования.
+	const VkBufferCreateInfo stagingInfo{
+		.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+		.size = size,
+		.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+		.sharingMode = VK_SHARING_MODE_EXCLUSIVE
+	};
+
+	const VmaAllocationCreateInfo stagingAllocInfo{
+		.usage = VMA_MEMORY_USAGE_CPU_ONLY
+	};
+
+	VkBuffer stagingBuffer = VK_NULL_HANDLE;
+	VmaAllocation stagingAllocation{};
+
+	if (vmaCreateBuffer(context.allocator, &stagingInfo, &stagingAllocInfo, &stagingBuffer,
+	                    &stagingAllocation, nullptr) != VK_SUCCESS) {
+		std::cerr << "Failed to allocate staging buffer\n";
+		vmaDestroyBuffer(context.allocator, out.buffer, out.allocation);
+		out.buffer = VK_NULL_HANDLE;
+		out.allocation = VmaAllocation{};
+		out.capacity = 0;
+		return false;
+	}
+
+	void* mapped = nullptr;
+	if (vmaMapMemory(context.allocator, stagingAllocation, &mapped) != VK_SUCCESS) {
+		std::cerr << "Failed to map staging buffer memory\n";
+		vmaDestroyBuffer(context.allocator, stagingBuffer, stagingAllocation);
+		vmaDestroyBuffer(context.allocator, out.buffer, out.allocation);
+		out.buffer = VK_NULL_HANDLE;
+		out.allocation = VmaAllocation{};
+		out.capacity = 0;
+		return false;
+	}
+
+	std::memcpy(mapped, data, static_cast<size_t>(size));
+	vmaUnmapMemory(context.allocator, stagingAllocation);
+
+	// Копирование выполняется одноразовым командным буфером и завершается
+	// до возврата из функции: к моменту рисования данные уже в VRAM.
+	VkCommandBufferAllocateInfo allocCmdInfo{
+		.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+		.commandPool = transferCommandPool,
+		.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+		.commandBufferCount = 1
+	};
+
+	VkCommandBuffer commandBuffer = VK_NULL_HANDLE;
+	vkAllocateCommandBuffers(context.device, &allocCmdInfo, &commandBuffer);
+
+	const VkCommandBufferBeginInfo begin{
+		.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+		.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT
+	};
+	vkBeginCommandBuffer(commandBuffer, &begin);
+
+	const VkBufferCopy copyRegion{
+		.srcOffset = 0,
+		.dstOffset = 0,
+		.size = size
+	};
+	vkCmdCopyBuffer(commandBuffer, stagingBuffer, out.buffer, 1, &copyRegion);
+
+	vkEndCommandBuffer(commandBuffer);
+
+	const VkSubmitInfo submit{
+		.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+		.commandBufferCount = 1,
+		.pCommandBuffers = &commandBuffer
+	};
+	vkQueueSubmit(context.graphics_queue, 1, &submit, VK_NULL_HANDLE);
+	vkQueueWaitIdle(context.graphics_queue);
+
+	vkFreeCommandBuffers(context.device, transferCommandPool, 1, &commandBuffer);
+	vmaDestroyBuffer(context.allocator, stagingBuffer, stagingAllocation);
+
+	return true;
+}
+
+void destroyDeviceBuffer(DeviceBuffer& buffer) {
+	if (buffer.buffer == VK_NULL_HANDLE) {
+		return;
+	}
+
+	vmaDestroyBuffer(context.allocator, buffer.buffer, buffer.allocation);
+	buffer.buffer = VK_NULL_HANDLE;
+	buffer.allocation = VmaAllocation{};
+	buffer.capacity = 0;
+}
+
 bool createMesh(Mesh& mesh, const std::vector<Vertex>& vertices) {
 	if (vertices.empty()) {
 		return false;
 	}
 
-	if (!createHostBuffer(vertices.size() * sizeof(Vertex), VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
-	                      vertices.data(), mesh.buffer)) {
+	if (!createDeviceBuffer(vertices.size() * sizeof(Vertex), VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
+	                        vertices.data(), mesh.buffer)) {
 		return false;
 	}
 
 	mesh.vertexCount = static_cast<uint32_t>(vertices.size());
 
 	return true;
+}
+
+// ---------------------------------------------------------------------------
+// Текстуры
+// ---------------------------------------------------------------------------
+
+void destroyTexture(Texture& texture);
+
+// Загрузка изображения из файла: пиксели читаются stb_image, копируются
+// через staging-буфер в VRAM, затем генерируются мипмапы.
+bool createTextureFromFile(const std::string& path, Texture& out) {
+	int width = 0;
+	int height = 0;
+	int channels = 0;
+
+	// stb_image всегда возвращает 8-битный RGB или RGBA, независимо от
+	// формата файла: PNG, JPEG, BMP, TGA и другие.
+	stbi_uc* pixels = stbi_load(path.c_str(), &width, &height, &channels,
+	                            STBI_rgb_alpha);
+
+	if (pixels == nullptr) {
+		std::cerr << "Failed to load texture: " << path << " (" << stbi_failure_reason()
+		          << ")\n";
+		return false;
+	}
+
+	// Четыре канала: выравнивание строк изображения совпадает с требованиями
+	// Vulkan, отдельная переупаковка пикселей не нужна.
+	const VkDeviceSize imageSize =
+		static_cast<VkDeviceSize>(width) * static_cast<VkDeviceSize>(height) * 4;
+
+	const uint32_t mipLevels =
+		static_cast<uint32_t>(std::floor(std::log2(std::max(width, height)))) + 1;
+
+	const VkImageCreateInfo imageInfo{
+		.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+		.imageType = VK_IMAGE_TYPE_2D,
+		.format = VK_FORMAT_R8G8B8A8_SRGB,
+		.extent = { static_cast<uint32_t>(width), static_cast<uint32_t>(height), 1 },
+		.mipLevels = mipLevels,
+		.arrayLayers = 1,
+		.samples = VK_SAMPLE_COUNT_1_BIT,
+		.tiling = VK_IMAGE_TILING_OPTIMAL,
+		.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+		         VK_IMAGE_USAGE_SAMPLED_BIT,
+		.sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+		.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED
+	};
+
+	const VmaAllocationCreateInfo allocInfo{
+		.usage = VMA_MEMORY_USAGE_GPU_ONLY
+	};
+
+	if (vmaCreateImage(context.allocator, &imageInfo, &allocInfo, &out.image,
+	                   &out.allocation, nullptr) != VK_SUCCESS) {
+		std::cerr << "Failed to allocate texture image: " << path << '\n';
+		stbi_image_free(pixels);
+		return false;
+	}
+
+	out.mipLevels = mipLevels;
+
+	// Staging-буфер с пикселями изображения.
+	const VkBufferCreateInfo stagingInfo{
+		.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+		.size = imageSize,
+		.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+		.sharingMode = VK_SHARING_MODE_EXCLUSIVE
+	};
+
+	const VmaAllocationCreateInfo stagingAllocInfo{
+		.usage = VMA_MEMORY_USAGE_CPU_ONLY
+	};
+
+	VkBuffer stagingBuffer = VK_NULL_HANDLE;
+	VmaAllocation stagingAllocation{};
+
+	if (vmaCreateBuffer(context.allocator, &stagingInfo, &stagingAllocInfo, &stagingBuffer,
+	                    &stagingAllocation, nullptr) != VK_SUCCESS) {
+		std::cerr << "Failed to allocate staging buffer for texture: " << path << '\n';
+		stbi_image_free(pixels);
+		destroyTexture(out);
+		return false;
+	}
+
+	void* mapped = nullptr;
+	if (vmaMapMemory(context.allocator, stagingAllocation, &mapped) != VK_SUCCESS) {
+		std::cerr << "Failed to map staging buffer memory for texture: " << path << '\n';
+		vmaDestroyBuffer(context.allocator, stagingBuffer, stagingAllocation);
+		stbi_image_free(pixels);
+		destroyTexture(out);
+		return false;
+	}
+
+	std::memcpy(mapped, pixels, static_cast<size_t>(imageSize));
+	vmaUnmapMemory(context.allocator, stagingAllocation);
+	stbi_image_free(pixels);
+
+	// Одноразовый командный буфер: копирование пикселей и генерация
+	// мипмапов выполняются до возврата из функции.
+	VkCommandBufferAllocateInfo allocCmdInfo{
+		.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+		.commandPool = transferCommandPool,
+		.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+		.commandBufferCount = 1
+	};
+
+	VkCommandBuffer commandBuffer = VK_NULL_HANDLE;
+	vkAllocateCommandBuffers(context.device, &allocCmdInfo, &commandBuffer);
+
+	const VkCommandBufferBeginInfo begin{
+		.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+		.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT
+	};
+	vkBeginCommandBuffer(commandBuffer, &begin);
+
+	// Переход в layout приёмника перед копированием.
+	const VkImageMemoryBarrier toDstBarrier{
+		.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+		.srcAccessMask = 0,
+		.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+		.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+		.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+		.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+		.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+		.image = out.image,
+		.subresourceRange = {
+			.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+			.baseMipLevel = 0,
+			.levelCount = mipLevels,
+			.baseArrayLayer = 0,
+			.layerCount = 1
+		}
+	};
+
+	vkCmdPipelineBarrier(commandBuffer, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+	                     VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1,
+	                     &toDstBarrier);
+
+	const VkBufferImageCopy copyRegion{
+		.imageSubresource = {
+			.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+			.mipLevel = 0,
+			.baseArrayLayer = 0,
+			.layerCount = 1
+		},
+		.imageExtent = { static_cast<uint32_t>(width), static_cast<uint32_t>(height), 1 }
+	};
+
+	vkCmdCopyBufferToImage(commandBuffer, stagingBuffer, out.image,
+	                       VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copyRegion);
+
+	// Генерация мипмапов: каждый уровень копируется из предыдущего командой
+	// blit с линейной фильтрацией. Попутно каждый уровень переводится в
+	// layout шейдерного чтения.
+	int32_t mipWidth = width;
+	int32_t mipHeight = height;
+
+	for (uint32_t i = 1; i < mipLevels; ++i) {
+		const VkImageMemoryBarrier toSrcBarrier{
+			.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+			.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+			.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
+			.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+			.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+			.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+			.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+			.image = out.image,
+			.subresourceRange = {
+				.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+				.baseMipLevel = i - 1,
+				.levelCount = 1,
+				.baseArrayLayer = 0,
+				.layerCount = 1
+			}
+		};
+
+		vkCmdPipelineBarrier(commandBuffer, VK_PIPELINE_STAGE_TRANSFER_BIT,
+		                     VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1,
+		                     &toSrcBarrier);
+
+		const VkImageBlit blit{
+			.srcSubresource = {
+				.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+				.mipLevel = i - 1,
+				.baseArrayLayer = 0,
+				.layerCount = 1
+			},
+			.srcOffsets = { { 0, 0, 0 }, { mipWidth, mipHeight, 1 } },
+			.dstSubresource = {
+				.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+				.mipLevel = i,
+				.baseArrayLayer = 0,
+				.layerCount = 1
+			},
+			.dstOffsets = { { 0, 0, 0 }, { mipWidth > 1 ? mipWidth / 2 : 1,
+			                               mipHeight > 1 ? mipHeight / 2 : 1, 1 } }
+		};
+
+		vkCmdBlitImage(commandBuffer, out.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+		               out.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit,
+		               VK_FILTER_LINEAR);
+
+		mipWidth = std::max(mipWidth / 2, 1);
+		mipHeight = std::max(mipHeight / 2, 1);
+	}
+
+	// Все уровни переводятся в layout шейдерного чтения: уровни до
+	// последнего уже в TRANSFER_SRC, последний — в TRANSFER_DST.
+	// UNIFORM-барьер с oldLayout UNDEFINED сбрасывает содержимое уровней,
+	// поэтому каждый уровень переводится отдельным барьером из его текущего
+	// layout.
+	for (uint32_t i = 0; i < mipLevels; ++i) {
+		const bool isLast = i == mipLevels - 1;
+
+		const VkImageMemoryBarrier toShaderBarrier{
+			.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+			.srcAccessMask = isLast ? VkAccessFlags{ VK_ACCESS_TRANSFER_WRITE_BIT }
+			                        : VkAccessFlags{ VK_ACCESS_TRANSFER_READ_BIT },
+			.dstAccessMask = VK_ACCESS_SHADER_READ_BIT,
+			.oldLayout = isLast ? VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL
+			                    : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+			.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+			.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+			.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+			.image = out.image,
+			.subresourceRange = {
+				.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+				.baseMipLevel = i,
+				.levelCount = 1,
+				.baseArrayLayer = 0,
+				.layerCount = 1
+			}
+		};
+
+		vkCmdPipelineBarrier(commandBuffer, VK_PIPELINE_STAGE_TRANSFER_BIT,
+		                     VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, nullptr, 0,
+		                     nullptr, 1, &toShaderBarrier);
+	}
+
+	vkEndCommandBuffer(commandBuffer);
+
+	const VkSubmitInfo submit{
+		.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+		.commandBufferCount = 1,
+		.pCommandBuffers = &commandBuffer
+	};
+	vkQueueSubmit(context.graphics_queue, 1, &submit, VK_NULL_HANDLE);
+	vkQueueWaitIdle(context.graphics_queue);
+
+	vkFreeCommandBuffers(context.device, transferCommandPool, 1, &commandBuffer);
+	vmaDestroyBuffer(context.allocator, stagingBuffer, stagingAllocation);
+
+	// Представление изображения: все мипмапы, доступ шейдерному чтению.
+	const VkImageViewCreateInfo viewInfo{
+		.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+		.image = out.image,
+		.viewType = VK_IMAGE_VIEW_TYPE_2D,
+		.format = VK_FORMAT_R8G8B8A8_SRGB,
+		.subresourceRange = {
+			.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+			.baseMipLevel = 0,
+			.levelCount = mipLevels,
+			.baseArrayLayer = 0,
+			.layerCount = 1
+		}
+	};
+
+	if (vkCreateImageView(context.device, &viewInfo, nullptr, &out.view) != VK_SUCCESS) {
+		std::cerr << "Failed to create texture image view: " << path << '\n';
+		destroyTexture(out);
+		return false;
+	}
+
+	// Сэмплер: трилинейная фильтрация с мипмапами, повтор текстуры по краям
+	// — тайлинг пола и стен опирается на координаты за пределами [0, 1].
+	const VkSamplerCreateInfo samplerInfo{
+		.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+		.magFilter = VK_FILTER_LINEAR,
+		.minFilter = VK_FILTER_LINEAR,
+		.mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR,
+		.addressModeU = VK_SAMPLER_ADDRESS_MODE_REPEAT,
+		.addressModeV = VK_SAMPLER_ADDRESS_MODE_REPEAT,
+		.addressModeW = VK_SAMPLER_ADDRESS_MODE_REPEAT,
+		.mipLodBias = 0.0f,
+		.anisotropyEnable = VK_FALSE,
+		.maxAnisotropy = 1.0f,
+		.minLod = 0.0f,
+		.maxLod = static_cast<float>(mipLevels)
+	};
+
+	if (vkCreateSampler(context.device, &samplerInfo, nullptr, &out.sampler) != VK_SUCCESS) {
+		std::cerr << "Failed to create texture sampler: " << path << '\n';
+		destroyTexture(out);
+		return false;
+	}
+
+	return true;
+}
+
+void destroyTexture(Texture& texture) {
+	if (texture.sampler != VK_NULL_HANDLE) {
+		vkDestroySampler(context.device, texture.sampler, nullptr);
+		texture.sampler = VK_NULL_HANDLE;
+	}
+
+	if (texture.view != VK_NULL_HANDLE) {
+		vkDestroyImageView(context.device, texture.view, nullptr);
+		texture.view = VK_NULL_HANDLE;
+	}
+
+	if (texture.image != VK_NULL_HANDLE) {
+		vmaDestroyImage(context.allocator, texture.image, texture.allocation);
+		texture.image = VK_NULL_HANDLE;
+		texture.allocation = VmaAllocation{};
+	}
+
+	texture.mipLevels = 1;
 }
 
 // ---------------------------------------------------------------------------
@@ -529,6 +1133,12 @@ const VkVertexInputAttributeDescription vertexAttributeDescriptions[] = {
 		.format = VK_FORMAT_R32G32B32_SFLOAT,
 		.offset = offsetof(Vertex, normal)
 	},
+	{
+		.location = 2,
+		.binding = 0,
+		.format = VK_FORMAT_R32G32_SFLOAT,
+		.offset = offsetof(Vertex, uv)
+	},
 };
 
 bool createDescriptorLayouts() {
@@ -566,19 +1176,27 @@ bool createDescriptorLayouts() {
 	}
 
 	// Набор дескрипторов модели: данные о трансформации и материале одного
-	// объекта. Динамическое смещение позволяет менять объект, не пересоздавая
-	// набор дескрипторов.
-	const VkDescriptorSetLayoutBinding modelBinding{
-		.binding = 0,
-		.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC,
-		.descriptorCount = 1,
-		.stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT
+	// объекта (динамическое смещение в общем буфере) и кортеж
+	// изображение-сэмплер с альбедо-текстурой материала.
+	const VkDescriptorSetLayoutBinding modelBindings[] = {
+		{
+			.binding = 0,
+			.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC,
+			.descriptorCount = 1,
+			.stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT
+		},
+		{
+			.binding = 1,
+			.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+			.descriptorCount = 1,
+			.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT
+		}
 	};
 
 	const VkDescriptorSetLayoutCreateInfo modelLayoutInfo{
 		.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
-		.bindingCount = 1,
-		.pBindings = &modelBinding
+		.bindingCount = static_cast<uint32_t>(std::size(modelBindings)),
+		.pBindings = modelBindings
 	};
 
 	if (vkCreateDescriptorSetLayout(context.device, &modelLayoutInfo, nullptr,
@@ -591,26 +1209,35 @@ bool createDescriptorLayouts() {
 }
 
 bool createDescriptorPoolAndSets() {
+	// Пул рассчитан на набор сцены и по одному набору на каждый материал:
+	// каждый материал привязывает динамический uniform-буфер и свою
+	// текстуру.
 	const VkDescriptorPoolSize poolSizes[] = {
 		// Набор дескрипторов сцены: uniform-буфер параметров сцены.
 		{
 			.type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
 			.descriptorCount = 1
 		},
-		// Набор дескрипторов модели: uniform-буфер с динамическим смещением.
+		// Динамический uniform-буфер: один дескриптор в каждом наборе
+		// материала.
 		{
 			.type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC,
-			.descriptorCount = 1
+			.descriptorCount = maxMaterials
 		},
 		{
 			.type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
 			.descriptorCount = 2
 		},
+		// Кортеж изображение-сэмплер: по одному в каждом наборе материала.
+		{
+			.type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+			.descriptorCount = maxMaterials
+		},
 	};
 
 	const VkDescriptorPoolCreateInfo poolInfo{
 		.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
-		.maxSets = 2,
+		.maxSets = 1 + maxMaterials,
 		.poolSizeCount = static_cast<uint32_t>(std::size(poolSizes)),
 		.pPoolSizes = poolSizes
 	};
@@ -620,24 +1247,76 @@ bool createDescriptorPoolAndSets() {
 		return false;
 	}
 
-	const VkDescriptorSetLayout layouts[] = { sceneSetLayout, modelSetLayout };
+	const VkDescriptorSetLayout sceneLayouts[] = { sceneSetLayout };
 
-	const VkDescriptorSetAllocateInfo setInfo{
+	const VkDescriptorSetAllocateInfo sceneSetInfo{
 		.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
 		.descriptorPool = descriptorPool,
-		.descriptorSetCount = 2,
-		.pSetLayouts = layouts
+		.descriptorSetCount = 1,
+		.pSetLayouts = sceneLayouts
 	};
 
-	VkDescriptorSet sets[2] = { VK_NULL_HANDLE, VK_NULL_HANDLE };
-
-	if (vkAllocateDescriptorSets(context.device, &setInfo, sets) != VK_SUCCESS) {
+	if (vkAllocateDescriptorSets(context.device, &sceneSetInfo, &sceneDescriptorSet) !=
+	    VK_SUCCESS) {
 		std::cerr << "Failed to allocate descriptor sets\n";
 		return false;
 	}
 
-	sceneDescriptorSet = sets[0];
-	modelDescriptorSet = sets[1];
+	return true;
+}
+
+// Выделение набора дескрипторов для материала и привязка кортежа
+// изображение-сэмплер. Динамический uniform-буфер свойств модели привязан
+// в том же наборе: все объекты с этим материалом читают свойства из
+// общего буфера через динамическое смещение.
+bool createMaterialDescriptorSet(const Texture& texture, VkDescriptorSet& out) {
+	const VkDescriptorSetLayout layouts[] = { modelSetLayout };
+
+	const VkDescriptorSetAllocateInfo setInfo{
+		.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+		.descriptorPool = descriptorPool,
+		.descriptorSetCount = 1,
+		.pSetLayouts = layouts
+	};
+
+	if (vkAllocateDescriptorSets(context.device, &setInfo, &out) != VK_SUCCESS) {
+		std::cerr << "Failed to allocate descriptor set for material\n";
+		return false;
+	}
+
+	const VkDescriptorBufferInfo modelUniformInfo{
+		.buffer = modelUniformBuffer.buffer,
+		.offset = 0,
+		.range = sizeof(GpuModelBlock)
+	};
+
+	const VkDescriptorImageInfo imageInfo{
+		.sampler = texture.sampler,
+		.imageView = texture.view,
+		.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+	};
+
+	const VkWriteDescriptorSet writes[] = {
+		{
+			.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+			.dstSet = out,
+			.dstBinding = 0,
+			.descriptorCount = 1,
+			.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC,
+			.pBufferInfo = &modelUniformInfo
+		},
+		{
+			.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+			.dstSet = out,
+			.dstBinding = 1,
+			.descriptorCount = 1,
+			.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+			.pImageInfo = &imageInfo
+		}
+	};
+
+	vkUpdateDescriptorSets(context.device, static_cast<uint32_t>(std::size(writes)), writes,
+	                       0, nullptr);
 
 	return true;
 }
@@ -706,15 +1385,6 @@ bool createDescriptorData() {
 		.range = sizeof(GpuSceneBlock)
 	};
 
-	// Диапазон динамического дескриптора — размер данных одного объекта.
-	// Смещение добавляется к нему, поэтому диапазон не может быть больше
-	// размера блока, иначе последний слот вышел бы за границы буфера.
-	const VkDescriptorBufferInfo modelUniformInfo{
-		.buffer = modelUniformBuffer.buffer,
-		.offset = 0,
-		.range = sizeof(GpuModelBlock)
-	};
-
 	const VkWriteDescriptorSet writes[] = {
 		{
 			.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
@@ -723,14 +1393,6 @@ bool createDescriptorData() {
 			.descriptorCount = 1,
 			.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
 			.pBufferInfo = &sceneUniformInfo
-		},
-		{
-			.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-			.dstSet = modelDescriptorSet,
-			.dstBinding = 0,
-			.descriptorCount = 1,
-			.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC,
-			.pBufferInfo = &modelUniformInfo
 		},
 	};
 
@@ -744,12 +1406,22 @@ bool createDescriptorData() {
 }
 
 bool createPipelineLayout() {
+	// Push-константы включают анаглифное сэмплирование картины: флаг,
+	// время и параметры эффекта передаются без uniform-буферов.
+	const VkPushConstantRange pushConstantRange{
+		.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT,
+		.offset = 0,
+		.size = sizeof(GpuEffectPush)
+	};
+
 	const VkDescriptorSetLayout layouts[] = { sceneSetLayout, modelSetLayout };
 
 	const VkPipelineLayoutCreateInfo layoutInfo{
 		.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
 		.setLayoutCount = 2,
-		.pSetLayouts = layouts
+		.pSetLayouts = layouts,
+		.pushConstantRangeCount = 1,
+		.pPushConstantRanges = &pushConstantRange
 	};
 
 	if (vkCreatePipelineLayout(context.device, &layoutInfo, nullptr, &pipelineLayout) != VK_SUCCESS) {
@@ -1024,6 +1696,22 @@ bool createPipelines() {
 		return false;
 	}
 
+	const auto pictureVertexCode = readFile("shaders/picture.vert.spv");
+	const auto pictureFragmentCode = readFile("shaders/picture.frag.spv");
+
+	const VkShaderModule pictureVertexModule = createShaderModule(pictureVertexCode);
+	const VkShaderModule pictureFragmentModule = createShaderModule(pictureFragmentCode);
+
+	const bool pictureOk = createGraphicsPipeline(pictureVertexModule, pictureFragmentModule,
+	                                              picturePipeline);
+
+	vkDestroyShaderModule(context.device, pictureVertexModule, nullptr);
+	vkDestroyShaderModule(context.device, pictureFragmentModule, nullptr);
+
+	if (!pictureOk) {
+		return false;
+	}
+
 	const auto unlitVertexCode = readFile("shaders/unlit.vert.spv");
 	const auto unlitFragmentCode = readFile("shaders/unlit.frag.spv");
 
@@ -1073,11 +1761,15 @@ struct DrawItem {
 	glm::mat4 model = glm::mat4(1.0f);
 	glm::vec4 albedo{1.0f, 1.0f, 1.0f, 1.0f};
 	glm::vec4 specular{0.5f, 0.5f, 0.5f, 32.0f};
+	// Материал: набор дескрипторов с текстурой альбедо. nullptr — объект
+	// рисуется без текстуры (фигуры визуализации источников).
+	const TexturedMaterial* material = nullptr;
 };
 
-// Освещённые объекты, фигуры визуализации источников и прозрачные конусы
-// рисуются разными пайплайнами, поэтому хранятся в отдельных списках.
+// Освещённые объекты рисуются пайплайном сцены, картина — пайплайном с
+// push-константами анаглифа, поэтому списки разделяются.
 std::vector<DrawItem> litItems;
+std::vector<DrawItem> pictureItems;
 std::vector<DrawItem> unlitItems;
 std::vector<DrawItem> transparentItems;
 
@@ -1171,6 +1863,77 @@ void onScroll(double yoffset) {
 	);
 }
 
+// Загрузка всех текстур из папки и создание наборов дескрипторов
+// материалов. Имена файлов без расширения становятся именами материалов
+// в выпадающем списке интерфейса.
+bool createTexturesAndMaterials() {
+	namespace fs = std::filesystem;
+
+	if (!fs::exists(texturesDirectory)) {
+		std::cerr << "Textures directory not found: " << texturesDirectory << '\n';
+		return false;
+	}
+
+	std::vector<std::string> files;
+
+	for (const fs::directory_entry& entry : fs::directory_iterator(texturesDirectory)) {
+		if (!entry.is_regular_file()) {
+			continue;
+		}
+
+		const std::string extension = entry.path().extension().string();
+
+		std::string lower;
+		for (char c : extension) {
+			lower += static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+		}
+
+		if (lower == ".png" || lower == ".jpg" || lower == ".jpeg" || lower == ".bmp" ||
+		    lower == ".tga" || lower == ".gif") {
+			files.push_back(entry.path().string());
+		}
+	}
+
+	std::sort(files.begin(), files.end());
+
+	if (files.empty()) {
+		std::cerr << "No texture files found in " << texturesDirectory << '\n';
+		return false;
+	}
+
+	textures.reserve(files.size());
+	materials.reserve(files.size());
+
+	for (const std::string& path : files) {
+		Texture texture;
+		if (!createTextureFromFile(path, texture)) {
+			return false;
+		}
+
+		textures.push_back(std::move(texture));
+
+		TexturedMaterial material;
+		material.name = fs::path(path).stem().string();
+
+		if (!createMaterialDescriptorSet(textures.back(), material.descriptorSet)) {
+			return false;
+		}
+
+		materials.push_back(std::move(material));
+
+		std::cout << "Loaded texture: " << path << '\n';
+	}
+
+	// Резервный набор дескрипторов: та же раскладка, что у материалов, но
+	// с первой текстурой. Используется фигурами визуализации источников,
+	// которые рисуются без текстур.
+	if (!createMaterialDescriptorSet(textures.front(), fallbackMaterialSet)) {
+		return false;
+	}
+
+	return true;
+}
+
 bool initialize() {
 	// При любой ошибке освобождаем уже созданные ресурсы: иначе их уничтожит
 	// освобождение аллокатора, что приводит к assertion в VMA.
@@ -1179,12 +1942,33 @@ bool initialize() {
 		return false;
 	};
 
+	// Одноразовый command pool для копирования в VRAM.
+	const VkCommandPoolCreateInfo transferPoolInfo{
+		.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+		.flags = 0,
+		.queueFamilyIndex = context.graphics_queue_index
+	};
+
+	if (vkCreateCommandPool(context.device, &transferPoolInfo, nullptr,
+	                        &transferCommandPool) != VK_SUCCESS) {
+		std::cerr << "Failed to create transfer command pool\n";
+		return fail();
+	}
+
 	// Геометрия сцены.
 	if (!createMesh(pyramidMesh, makePyramid(0.5f, 1.0f))) {
 		return fail();
 	}
 
-	if (!createMesh(floorMesh, makeFloor(floorHalfSize))) {
+	if (!createMesh(floorMesh, makeFloor(floorHalfSize, 12.0f))) {
+		return fail();
+	}
+
+	if (!createMesh(wallMesh, makeWall(floorHalfSize, 6.0f, 6.0f, 2.0f))) {
+		return fail();
+	}
+
+	if (!createMesh(pictureMesh, makePicture(2.6f, 3.2f))) {
 		return fail();
 	}
 
@@ -1208,6 +1992,12 @@ bool initialize() {
 		return fail();
 	}
 
+	// Текстуры и материалы: наборы дескрипторов ссылаются на общий
+	// uniform-буфер моделей, поэтому создаются после него.
+	if (!createTexturesAndMaterials()) {
+		return fail();
+	}
+
 	if (!createPipelineLayout()) {
 		return fail();
 	}
@@ -1216,6 +2006,22 @@ bool initialize() {
 		return fail();
 	}
 
+	// Стартовый выбор текстур: пирамида — pool, пол — chess, стена — bricks.
+	const auto findMaterial = [](const char* name) -> int {
+		for (size_t i = 0; i < materials.size(); ++i) {
+			if (materials[i].name == name) {
+				return static_cast<int>(i);
+			}
+		}
+
+		return 0;
+	};
+
+	state.pyramidTextureIndex = findMaterial("pool");
+	state.floorTextureIndex = findMaterial("chess");
+	state.wallTextureIndex = findMaterial("bricks");
+	state.pictureTextureIndex = findMaterial("chess");
+
 	// Стартовый набор источников света.
 	PointLight warmPoint;
 	warmPoint.position = glm::vec3{ 2.6f, 2.4f, 2.2f };
@@ -1223,6 +2029,14 @@ bool initialize() {
 	warmPoint.intensity = 22.0f;
 	warmPoint.range = 12.0f;
 	pointLights.push_back(warmPoint);
+
+	// Подсветка картины: источник перед стеной, чтобы анаглиф читался.
+	PointLight pictureLight;
+	pictureLight.position = glm::vec3{ 0.0f, 3.0f, -floorHalfSize + 4.0f };
+	pictureLight.color = glm::vec3{ 1.0f, 0.97f, 0.92f };
+	pictureLight.intensity = 9.0f;
+	pictureLight.range = 10.0f;
+	pointLights.push_back(pictureLight);
 
 	SpotLight overheadSpot;
 	overheadSpot.position = glm::vec3{ -2.0f, 5.0f, -1.0f };
@@ -1242,6 +2056,7 @@ void shutdown() {
 	vkQueueWaitIdle(context.graphics_queue);
 
 	vkDestroyPipeline(context.device, scenePipeline, nullptr);
+	vkDestroyPipeline(context.device, picturePipeline, nullptr);
 	vkDestroyPipeline(context.device, unlitPipeline, nullptr);
 	vkDestroyPipeline(context.device, unlitBlendPipeline, nullptr);
 	vkDestroyPipelineLayout(context.device, pipelineLayout, nullptr);
@@ -1251,10 +2066,24 @@ void shutdown() {
 	destroyHostBuffer(modelUniformBuffer);
 	destroyHostBuffer(sceneUniformBuffer);
 
-	destroyHostBuffer(pyramidMesh.buffer);
-	destroyHostBuffer(floorMesh.buffer);
-	destroyHostBuffer(cubeMesh.buffer);
-	destroyHostBuffer(coneMesh.buffer);
+	destroyDeviceBuffer(pyramidMesh.buffer);
+	destroyDeviceBuffer(floorMesh.buffer);
+	destroyDeviceBuffer(wallMesh.buffer);
+	destroyDeviceBuffer(pictureMesh.buffer);
+	destroyDeviceBuffer(cubeMesh.buffer);
+	destroyDeviceBuffer(coneMesh.buffer);
+
+	for (Texture& texture : textures) {
+		destroyTexture(texture);
+	}
+	textures.clear();
+	materials.clear();
+	fallbackMaterialSet = VK_NULL_HANDLE;
+
+	if (transferCommandPool != VK_NULL_HANDLE) {
+		vkDestroyCommandPool(context.device, transferCommandPool, nullptr);
+		transferCommandPool = VK_NULL_HANDLE;
+	}
 
 	if (descriptorPool != VK_NULL_HANDLE) {
 		vkDestroyDescriptorPool(context.device, descriptorPool, nullptr);
@@ -1305,6 +2134,18 @@ void drawMaterialControls(const char* id, Material& material) {
 	ImGui::PopID();
 }
 
+// Выпадающий список выбора текстуры материала.
+void drawTextureSelector(const char* label, int& textureIndex) {
+	std::vector<const char*> names;
+	names.reserve(materials.size());
+
+	for (const TexturedMaterial& material : materials) {
+		names.push_back(material.name.c_str());
+	}
+
+	ImGui::Combo(label, &textureIndex, names.data(), static_cast<int>(names.size()));
+}
+
 void drawScenePanel() {
 	ImGui::Begin("Сцена");
 
@@ -1324,11 +2165,26 @@ void drawScenePanel() {
 
 	ImGui::Separator();
 	ImGui::TextUnformatted("Материал пирамиды");
+	drawTextureSelector("Текстура", state.pyramidTextureIndex);
 	drawMaterialControls("pyramid", state.pyramidMaterial);
 
 	ImGui::Separator();
 	ImGui::TextUnformatted("Материал пола");
+	drawTextureSelector("Текстура##floor", state.floorTextureIndex);
 	drawMaterialControls("floor", state.floorMaterial);
+
+	ImGui::Separator();
+	ImGui::TextUnformatted("Материал стены");
+	drawTextureSelector("Текстура##wall", state.wallTextureIndex);
+	drawMaterialControls("wall", state.wallMaterial);
+
+	ImGui::Separator();
+	ImGui::TextUnformatted("Картина");
+	drawTextureSelector("Текстура##picture", state.pictureTextureIndex);
+	ImGui::Checkbox("Анаглифное сэмплирование", &state.pictureAnaglyphEnabled);
+	ImGui::DragFloat("Сила эффекта", &state.anaglyphStrength, 0.001f, 0.0f, 0.2f, "%.3f");
+	ImGui::DragFloat("Пульсация", &state.anaglyphPulse, 0.01f, 0.0f, 3.0f, "%.2f");
+	drawMaterialControls("picture", state.pictureMaterial);
 
 	ImGui::Separator();
 	ImGui::TextUnformatted("Объект");
@@ -1659,15 +2515,28 @@ void render(const graphics::internal::FrameData& fd) {
 
 	// ---- Список объектов ----
 	litItems.clear();
+	pictureItems.clear();
 	unlitItems.clear();
 	transparentItems.clear();
+
+	// Материал по индексу текстуры из выпадающего списка.
+	const auto materialByIndex = [](int index) -> const TexturedMaterial* {
+		if (materials.empty()) {
+			return nullptr;
+		}
+
+		const size_t i = std::clamp(static_cast<size_t>(std::max(index, 0)), size_t{ 0 },
+		                            materials.size() - 1);
+		return &materials[i];
+	};
 
 	litItems.push_back(DrawItem{
 		.mesh = &pyramidMesh,
 		.model = pyramidModel,
 		.albedo = glm::vec4(state.pyramidMaterial.albedo, 1.0f),
 		.specular = glm::vec4(state.pyramidMaterial.specularColor,
-		                      state.pyramidMaterial.shininess)
+		                      state.pyramidMaterial.shininess),
+		.material = materialByIndex(state.pyramidTextureIndex)
 	});
 
 	litItems.push_back(DrawItem{
@@ -1675,7 +2544,35 @@ void render(const graphics::internal::FrameData& fd) {
 		.model = glm::mat4(1.0f),
 		.albedo = glm::vec4(state.floorMaterial.albedo, 1.0f),
 		.specular = glm::vec4(state.floorMaterial.specularColor,
-		                      state.floorMaterial.shininess)
+		                      state.floorMaterial.shininess),
+		.material = materialByIndex(state.floorTextureIndex)
+	});
+
+	// Стена за сценой: кирпич, на ней висит картина с анаглифом.
+	const glm::mat4 wallModel = glm::translate(
+		glm::mat4(1.0f), glm::vec3(0.0f, 0.0f, -floorHalfSize + 0.01f));
+
+	litItems.push_back(DrawItem{
+		.mesh = &wallMesh,
+		.model = wallModel,
+		.albedo = glm::vec4(state.wallMaterial.albedo, 1.0f),
+		.specular = glm::vec4(state.wallMaterial.specularColor,
+		                      state.wallMaterial.shininess),
+		.material = materialByIndex(state.wallTextureIndex)
+	});
+
+	// Картина на стене: рисуется отдельным пайплайном с push-константами
+	// анаглифного сэмплирования. Висит по центру стены, чуть выше уровня глаз.
+	const glm::mat4 pictureModel = glm::translate(
+		glm::mat4(1.0f), glm::vec3(0.0f, 1.6f, -floorHalfSize + 0.03f));
+
+	pictureItems.push_back(DrawItem{
+		.mesh = &pictureMesh,
+		.model = pictureModel,
+		.albedo = glm::vec4(state.pictureMaterial.albedo, 1.0f),
+		.specular = glm::vec4(state.pictureMaterial.specularColor,
+		                      state.pictureMaterial.shininess),
+		.material = materialByIndex(state.pictureTextureIndex)
 	});
 
 	// Визуализация источников света: постоянный цвет, без освещения.
@@ -1798,12 +2695,30 @@ void render(const graphics::internal::FrameData& fd) {
 	// Счётчик слотов общего буфера моделей: каждому объекту — свой слот.
 	uint32_t slot = 0;
 
-	auto drawItems = [&](const std::vector<DrawItem>& items, VkPipeline pipeline) {
+	// Push-константы анаглифного эффекта картины: включение, время, сила и
+	// пульсация смещения глаз. Свойства моделей остаются в uniform-буфере.
+	const GpuEffectPush effectPush{
+		.anaglyph = glm::vec4(
+			state.pictureAnaglyphEnabled ? 1.0f : 0.0f,
+			state.animationTime,
+			state.anaglyphStrength,
+			state.anaglyphPulse
+		)
+	};
+
+	auto drawItems = [&](const std::vector<DrawItem>& items, VkPipeline pipeline,
+	                     bool pushEffect) {
 		if (items.empty()) {
 			return;
 		}
 
 		vkCmdBindPipeline(fd.command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+
+		if (pushEffect) {
+			vkCmdPushConstants(fd.command_buffer, pipelineLayout,
+			                   VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(GpuEffectPush),
+			                   &effectPush);
+		}
 
 		for (const DrawItem& item : items) {
 			if (slot >= maxModelSlots) {
@@ -1827,9 +2742,15 @@ void render(const graphics::internal::FrameData& fd) {
 			                static_cast<size_t>(dynamicOffset),
 			            &modelBlock, sizeof(modelBlock));
 
+			// У каждого материала свой набор дескрипторов: динамический
+			// uniform-буфер свойств и кортеж изображение-сэмплер. Смещение
+			// задаётся прямо в команде привязки набора к пайплайну.
+			const VkDescriptorSet* set = item.material != nullptr
+			                             ? &item.material->descriptorSet
+			                             : &fallbackMaterialSet;
+
 			vkCmdBindDescriptorSets(fd.command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS,
-			                         pipelineLayout, 1, 1, &modelDescriptorSet, 1,
-			                         &dynamicOffset);
+			                         pipelineLayout, 1, 1, set, 1, &dynamicOffset);
 
 			vkCmdBindVertexBuffers(fd.command_buffer, 0, 1, &item.mesh->buffer.buffer,
 			                       &vertexOffset);
@@ -1839,9 +2760,10 @@ void render(const graphics::internal::FrameData& fd) {
 		}
 	};
 
-	drawItems(litItems, scenePipeline);
-	drawItems(unlitItems, unlitPipeline);
-	drawItems(transparentItems, unlitBlendPipeline);
+	drawItems(litItems, scenePipeline, false);
+	drawItems(pictureItems, picturePipeline, true);
+	drawItems(unlitItems, unlitPipeline, false);
+	drawItems(transparentItems, unlitBlendPipeline, false);
 
 	vkCmdEndRenderPass(fd.command_buffer);
 	vkEndCommandBuffer(fd.command_buffer);
