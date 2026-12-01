@@ -122,6 +122,7 @@ if(GLSLC_FOUND)
 
 	compile_shader(scene.vert)
 	compile_shader(scene.frag)
+	compile_shader(shadow.vert)
 	compile_shader(unlit.vert)
 	compile_shader(unlit.frag)
 	compile_shader(picture.vert)

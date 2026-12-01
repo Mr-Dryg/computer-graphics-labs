@@ -98,6 +98,10 @@ struct GpuSceneBlock {
 	glm::vec4 directionalDirection;
 	glm::vec4 directionalColor;
 	glm::vec4 lightCounts;
+	// Матрица вида-проекции солнца: вид из LookAt, проекция ортографическая.
+	glm::mat4 lightViewProjection;
+	// x — размер текселя карты теней, y — сдвиг глубины в шейдере.
+	glm::vec4 shadowParams;
 };
 
 // Данные модели (набор дескрипторов 1, binding 0).
@@ -130,7 +134,7 @@ struct GpuEffectPush {
 };
 
 // Раскладки структур должны совпадать с раскладкой в шейдерах.
-static_assert(sizeof(GpuSceneBlock) == 144, "раскладка SceneBlock разошлась с шейдером");
+static_assert(sizeof(GpuSceneBlock) == 224, "раскладка SceneBlock разошлась с шейдером");
 static_assert(sizeof(GpuModelBlock) == 160, "раскладка ModelBlock разошлась с шейдером");
 static_assert(sizeof(GpuPointLight) == 32, "раскладка PointLight разошлась с шейдером");
 static_assert(sizeof(GpuSpotLight) == 64, "раскладка SpotLight разошлась с шейдером");
@@ -167,7 +171,7 @@ struct SceneState {
 
 	// Направленный источник: направление задано к источнику.
 	glm::vec3 directionalColor{1.0f, 0.96f, 0.88f};
-	float directionalIntensity{1.1f};
+	float directionalIntensity{2.4f};
 	float directionalYawDegrees{0.0f};
 	float directionalPitchDegrees{55.0f};
 
@@ -201,6 +205,16 @@ struct SceneState {
 
 	// Визуализация источников света.
 	bool showLightVisualization{true};
+
+	// Карта теней: площадь, которую покрывает ортографическая проекция
+	// солнца (полуразмер в мировых единицах), и сдвиг глубины.
+	bool shadowsEnabled{true};
+	float shadowAreaHalfSize{12.0f};
+	// Сдвиг глубины в шейдере: прибавляется к сравниваемой глубине.
+	float shadowDepthBias{0.0008f};
+	// Сдвиг глубины растеризатора при записи карты теней.
+	float shadowRasterBias{0.6f};
+	float shadowRasterSlopeBias{1.2f};
 
 	// Анимация объекта (наследие лабораторной №1).
 	bool animationPaused = false;
@@ -449,6 +463,12 @@ VkPipeline scenePipeline;
 VkPipeline picturePipeline;
 VkPipeline unlitPipeline;
 VkPipeline unlitBlendPipeline;
+
+// Конвейер прохода карты теней: только вершинный шейдер, динамический
+// рендеринг без VkRenderPass. Собственная раскладка: набор сцены и набор
+// модели, push-констант нет.
+VkPipelineLayout shadowPipelineLayout;
+VkPipeline shadowPipeline;
 
 HostBuffer sceneUniformBuffer;
 HostBuffer modelUniformBuffer;
@@ -1110,6 +1130,42 @@ glm::vec3 directionFromAngles(float yawDegrees, float pitchDegrees) {
 	});
 }
 
+// Матрица вида-проекции солнца для карты теней. Вид строится LookAt из
+// точки над сценой вдоль направления к источнику, проекция —
+// ортографическая: направленный источник не имеет перспективы.
+glm::mat4 lightViewProjectionMatrix() {
+	const glm::vec3 toLight =
+		directionFromAngles(state.directionalYawDegrees, state.directionalPitchDegrees);
+
+	// Центр области теней: сцена стоит в начале координат, пол — в плоскости
+	// Y = 0. Камера солнца отодвинута назад по направлению к источнику.
+	const glm::vec3 center{ 0.0f, 0.0f, 0.0f };
+	const glm::vec3 eye = center + toLight * 40.0f;
+
+	// Если солнце смотрит строго вниз, мировая ось Y вырождается как «вверх»:
+	// подставляем ось Z.
+	glm::vec3 up{ 0.0f, 1.0f, 0.0f };
+	if (std::abs(glm::dot(toLight, up)) > 0.999f) {
+		up = glm::vec3(0.0f, 0.0f, 1.0f);
+	}
+
+	const glm::mat4 lightView = glm::lookAt(eye, center, up);
+
+	const float halfSize = std::max(state.shadowAreaHalfSize, 0.5f);
+
+	// Ортографическая проекция покрывает квадрат halfSize вокруг центра.
+	// Дальность по глубине выбрана с запасом: сцена невысокая, а карта
+	// теней должна захватывать и объекты над полом.
+	glm::mat4 lightProjection = glm::ortho(-halfSize, halfSize, -halfSize, halfSize,
+	                                       0.1f, 100.0f);
+
+	// Ось Y в NDC Vulkan направлена вниз: отражение выполняется в проекции,
+	// как и для основной камеры, чтобы winding совпадал с основным конвейером.
+	lightProjection[1][1] *= -1.0f;
+
+	return lightProjection * lightView;
+}
+
 // ---------------------------------------------------------------------------
 // Пайплайны
 // ---------------------------------------------------------------------------
@@ -1158,6 +1214,14 @@ bool createDescriptorLayouts() {
 		{
 			.binding = 2,
 			.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+			.descriptorCount = 1,
+			.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT
+		},
+		// Карта теней: кортеж изображение-сэмплер с сэмплером сравнения.
+		// Читается основными фрагментными шейдерами.
+		{
+			.binding = 3,
+			.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
 			.descriptorCount = 1,
 			.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT
 		},
@@ -1227,6 +1291,11 @@ bool createDescriptorPoolAndSets() {
 		{
 			.type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
 			.descriptorCount = 2
+		},
+		// Карта теней: один кортеж изображение-сэмплер в наборе сцены.
+		{
+			.type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+			.descriptorCount = 1
 		},
 		// Кортеж изображение-сэмплер: по одному в каждом наборе материала.
 		{
@@ -1385,6 +1454,14 @@ bool createDescriptorData() {
 		.range = sizeof(GpuSceneBlock)
 	};
 
+	// Карта теней привязывается к набору сцены: изображение глубины и
+	// сэмплер сравнения. Layout — только чтение глубины.
+	const VkDescriptorImageInfo shadowInfo{
+		.sampler = context.shadow_sampler,
+		.imageView = context.shadow_image_view,
+		.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+	};
+
 	const VkWriteDescriptorSet writes[] = {
 		{
 			.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
@@ -1393,6 +1470,14 @@ bool createDescriptorData() {
 			.descriptorCount = 1,
 			.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
 			.pBufferInfo = &sceneUniformInfo
+		},
+		{
+			.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+			.dstSet = sceneDescriptorSet,
+			.dstBinding = 3,
+			.descriptorCount = 1,
+			.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+			.pImageInfo = &shadowInfo
 		},
 	};
 
@@ -1728,6 +1813,148 @@ bool createPipelines() {
 	return unlitOk && unlitBlendOk;
 }
 
+// Раскладка конвейера карты теней: те же наборы сцены и модели, что у
+// основного конвейера, но без push-констант.
+bool createShadowPipelineLayout() {
+	const VkDescriptorSetLayout layouts[] = { sceneSetLayout, modelSetLayout };
+
+	const VkPipelineLayoutCreateInfo layoutInfo{
+		.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+		.setLayoutCount = static_cast<uint32_t>(std::size(layouts)),
+		.pSetLayouts = layouts
+	};
+
+	if (vkCreatePipelineLayout(context.device, &layoutInfo, nullptr,
+	                           &shadowPipelineLayout) != VK_SUCCESS) {
+		std::cerr << "Failed to create shadow pipeline layout\n";
+		return false;
+	}
+
+	return true;
+}
+
+// Конвейер прохода карты теней: единственный вершинный шейдер, который
+// проецирует геометрию матрицей солнца. Цветовых вложений нет, поэтому
+// pColorBlendState отсутствует, а формат вложения глубины задаётся через
+// VkPipelineRenderingCreateInfo — конвейер создаётся для динамического
+// рендеринга, без VkRenderPass.
+bool createShadowPipeline() {
+	const auto vertexCode = readFile("shaders/shadow.vert.spv");
+	const VkShaderModule vertexModule = createShaderModule(vertexCode);
+
+	if (vertexModule == VK_NULL_HANDLE) {
+		return false;
+	}
+
+	const VkPipelineShaderStageCreateInfo stage{
+		.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+		.stage = VK_SHADER_STAGE_VERTEX_BIT,
+		.module = vertexModule,
+		.pName = "main"
+	};
+
+	const VkPipelineVertexInputStateCreateInfo vertexInput{
+		.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,
+		.vertexBindingDescriptionCount = 1,
+		.pVertexBindingDescriptions = &vertexBindingDescription,
+		.vertexAttributeDescriptionCount =
+			static_cast<uint32_t>(std::size(vertexAttributeDescriptions)),
+		.pVertexAttributeDescriptions = vertexAttributeDescriptions
+	};
+
+	const VkPipelineInputAssemblyStateCreateInfo inputAssembly{
+		.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
+		.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST,
+		.primitiveRestartEnable = VK_FALSE
+	};
+
+	const VkPipelineViewportStateCreateInfo viewportState{
+		.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO,
+		.viewportCount = 1,
+		.scissorCount = 1
+	};
+
+	// Сдвиг глубины включается динамически: его величина задаётся перед
+	// проходом карты теней и настраивается из интерфейса.
+	const VkPipelineRasterizationStateCreateInfo rasterization{
+		.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
+		.depthClampEnable = VK_FALSE,
+		.rasterizerDiscardEnable = VK_FALSE,
+		.polygonMode = VK_POLYGON_MODE_FILL,
+		// Задние грани отсекаются: в карту глубины попадают только
+		// поверхности, обращённые к солнцу.
+		.cullMode = VK_CULL_MODE_BACK_BIT,
+		.frontFace = VK_FRONT_FACE_CLOCKWISE,
+		.depthBiasEnable = VK_TRUE,
+		.lineWidth = 1.0f
+	};
+
+	const VkPipelineMultisampleStateCreateInfo multisample{
+		.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
+		.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT,
+		.sampleShadingEnable = VK_FALSE
+	};
+
+	const VkPipelineDepthStencilStateCreateInfo depthStencil{
+		.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO,
+		.depthTestEnable = VK_TRUE,
+		.depthWriteEnable = VK_TRUE,
+		.depthCompareOp = VK_COMPARE_OP_LESS
+	};
+
+	const std::vector<VkDynamicState> dynamicStates = {
+		VK_DYNAMIC_STATE_VIEWPORT,
+		VK_DYNAMIC_STATE_SCISSOR,
+		VK_DYNAMIC_STATE_DEPTH_BIAS
+	};
+
+	const VkPipelineDynamicStateCreateInfo dynamicState{
+		.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO,
+		.dynamicStateCount = static_cast<uint32_t>(dynamicStates.size()),
+		.pDynamicStates = dynamicStates.data()
+	};
+
+	// Динамический рендеринг: формат вложения глубины задаётся здесь, а не
+	// в VkRenderPass. Цветовых вложений нет.
+	const VkPipelineRenderingCreateInfo renderingInfo{
+		.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO,
+		.colorAttachmentCount = 0,
+		.pColorAttachmentFormats = nullptr,
+		.depthAttachmentFormat = context.shadow_format
+	};
+
+	const VkGraphicsPipelineCreateInfo pipelineInfo{
+		.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
+		.pNext = &renderingInfo,
+		.stageCount = 1,
+		.pStages = &stage,
+		.pVertexInputState = &vertexInput,
+		.pInputAssemblyState = &inputAssembly,
+		.pViewportState = &viewportState,
+		.pRasterizationState = &rasterization,
+		.pMultisampleState = &multisample,
+		.pDepthStencilState = &depthStencil,
+		.pColorBlendState = nullptr,
+		.pDynamicState = &dynamicState,
+		.layout = shadowPipelineLayout,
+		.renderPass = VK_NULL_HANDLE,
+		.subpass = 0,
+		.basePipelineHandle = VK_NULL_HANDLE
+	};
+
+	const VkResult result = vkCreateGraphicsPipelines(context.device, VK_NULL_HANDLE, 1,
+	                                                  &pipelineInfo, nullptr, &shadowPipeline);
+
+	vkDestroyShaderModule(context.device, vertexModule, nullptr);
+
+	if (result != VK_SUCCESS) {
+		std::cerr << "Failed to create shadow graphics pipeline\n";
+		return false;
+	}
+
+	return true;
+}
+
 // ---------------------------------------------------------------------------
 // Данные источников света
 // ---------------------------------------------------------------------------
@@ -1764,6 +1991,9 @@ struct DrawItem {
 	// Материал: набор дескрипторов с текстурой альбедо. nullptr — объект
 	// рисуется без текстуры (фигуры визуализации источников).
 	const TexturedMaterial* material = nullptr;
+	// Слот в общем uniform-буфере моделей. Назначается до записи команд,
+	// потому что свойства моделей нужны и проходу карты теней, и основному.
+	uint32_t slot = 0;
 };
 
 // Освещённые объекты рисуются пайплайном сцены, картина — пайплайном с
@@ -2006,6 +2236,14 @@ bool initialize() {
 		return fail();
 	}
 
+	if (!createShadowPipelineLayout()) {
+		return fail();
+	}
+
+	if (!createShadowPipeline()) {
+		return fail();
+	}
+
 	// Стартовый выбор текстур: пирамида — pool, пол — chess, стена — bricks.
 	const auto findMaterial = [](const char* name) -> int {
 		for (size_t i = 0; i < materials.size(); ++i) {
@@ -2022,11 +2260,12 @@ bool initialize() {
 	state.wallTextureIndex = findMaterial("bricks");
 	state.pictureTextureIndex = findMaterial("chess");
 
-	// Стартовый набор источников света.
+	// Стартовый набор источников света. Интенсивности подобраны так, чтобы
+	// вклад направленного источника (и его тень) читался на фоне остальных.
 	PointLight warmPoint;
 	warmPoint.position = glm::vec3{ 2.6f, 2.4f, 2.2f };
 	warmPoint.color = glm::vec3{ 1.0f, 0.78f, 0.45f };
-	warmPoint.intensity = 22.0f;
+	warmPoint.intensity = 5.0f;
 	warmPoint.range = 12.0f;
 	pointLights.push_back(warmPoint);
 
@@ -2034,14 +2273,14 @@ bool initialize() {
 	PointLight pictureLight;
 	pictureLight.position = glm::vec3{ 0.0f, 3.0f, -floorHalfSize + 4.0f };
 	pictureLight.color = glm::vec3{ 1.0f, 0.97f, 0.92f };
-	pictureLight.intensity = 9.0f;
+	pictureLight.intensity = 3.0f;
 	pictureLight.range = 10.0f;
 	pointLights.push_back(pictureLight);
 
 	SpotLight overheadSpot;
 	overheadSpot.position = glm::vec3{ -2.0f, 5.0f, -1.0f };
 	overheadSpot.color = glm::vec3{ 0.7f, 0.82f, 1.0f };
-	overheadSpot.intensity = 90.0f;
+	overheadSpot.intensity = 22.0f;
 	overheadSpot.range = 18.0f;
 	overheadSpot.yawDegrees = 25.0f;
 	overheadSpot.pitchDegrees = -70.0f;
@@ -2059,7 +2298,9 @@ void shutdown() {
 	vkDestroyPipeline(context.device, picturePipeline, nullptr);
 	vkDestroyPipeline(context.device, unlitPipeline, nullptr);
 	vkDestroyPipeline(context.device, unlitBlendPipeline, nullptr);
+	vkDestroyPipeline(context.device, shadowPipeline, nullptr);
 	vkDestroyPipelineLayout(context.device, pipelineLayout, nullptr);
+	vkDestroyPipelineLayout(context.device, shadowPipelineLayout, nullptr);
 
 	destroyHostBuffer(pointLightBuffer);
 	destroyHostBuffer(spotLightBuffer);
@@ -2162,6 +2403,17 @@ void drawScenePanel() {
 	                 "%.0f grad");
 	ImGui::DragFloat("Тангаж к источнику", &state.directionalPitchDegrees, 0.5f, -89.0f, 89.0f,
 	                 "%.0f grad");
+
+	ImGui::Separator();
+	ImGui::TextUnformatted("Карта теней");
+	ImGui::Checkbox("Включить тени", &state.shadowsEnabled);
+	ImGui::DragFloat("Площадь проекции", &state.shadowAreaHalfSize, 0.1f, 1.0f, 40.0f,
+	                 "%.1f");
+	ImGui::DragFloat("Сдвиг глубины", &state.shadowDepthBias, 0.0001f, 0.0f, 0.05f, "%.4f");
+	ImGui::DragFloat("Сдвиг растеризатора", &state.shadowRasterBias, 0.05f, 0.0f, 10.0f,
+	                 "%.2f");
+	ImGui::DragFloat("Наклонный сдвиг", &state.shadowRasterSlopeBias, 0.05f, 0.0f, 10.0f,
+	                 "%.2f");
 
 	ImGui::Separator();
 	ImGui::TextUnformatted("Материал пирамиды");
@@ -2423,6 +2675,9 @@ void render(const graphics::internal::FrameData& fd) {
 
 	const glm::mat4 viewProjection = projection * view;
 
+	// Матрица солнца для карты теней: вид из LookAt, ортографическая проекция.
+	const glm::mat4 lightViewProjection = lightViewProjectionMatrix();
+
 	// Трансформация главного объекта нужна и для «прикреплённых» источников.
 	const glm::mat4 pyramidModel = pyramidModelMatrix();
 
@@ -2508,6 +2763,13 @@ void render(const graphics::internal::FrameData& fd) {
 			static_cast<float>(gpuPointLights.size()),
 			static_cast<float>(gpuSpotLights.size()),
 			0.0f, 0.0f
+		),
+		.lightViewProjection = lightViewProjection,
+		.shadowParams = glm::vec4(
+			1.0f / static_cast<float>(context.shadow_extent.width),
+			state.shadowDepthBias,
+			0.0f,
+			state.shadowsEnabled ? 1.0f : 0.0f
 		)
 	};
 
@@ -2661,6 +2923,93 @@ void render(const graphics::internal::FrameData& fd) {
 	};
 	vkBeginCommandBuffer(fd.command_buffer, &begin);
 
+	const VkDeviceSize vertexOffset = 0;
+
+	// Счётчик слотов общего буфера моделей: каждому объекту — свой слот.
+	// Слоты назначаются до записи команд: свойства моделей нужны и проходу
+	// карты теней, и основному проходу.
+	uint32_t slot = 0;
+
+	auto assignSlots = [&](std::vector<DrawItem>& items) {
+		for (DrawItem& item : items) {
+			if (slot >= maxModelSlots) {
+				break;
+			}
+
+			item.slot = slot++;
+
+			const GpuModelBlock modelBlock{
+				.model = item.model,
+				.normalMatrix = glm::mat4(
+					glm::transpose(glm::inverse(glm::mat3(item.model)))
+				),
+				.albedo = item.albedo,
+				.specular = item.specular
+			};
+
+			std::memcpy(static_cast<char*>(modelUniformBuffer.mapped) +
+			                static_cast<size_t>(item.slot * modelSlotStride),
+			            &modelBlock, sizeof(modelBlock));
+		}
+	};
+
+	assignSlots(litItems);
+	assignSlots(pictureItems);
+	assignSlots(unlitItems);
+	assignSlots(transparentItems);
+
+	// ---- Проход карты теней ----
+	// Геометрия рисуется динамическим рендерингом в изображение глубины
+	// с точки зрения солнца. Рисуются только освещённые объекты: фигуры
+	// визуализации источников света теней не отбрасывают.
+	if (state.shadowsEnabled) {
+		graphics::internal::beginShadowPass(fd.command_buffer);
+
+		const VkViewport shadowViewport{
+			0.0f, 0.0f,
+			float(context.shadow_extent.width), float(context.shadow_extent.height),
+			0.0f, 1.0f
+		};
+		const VkRect2D shadowScissor{ .offset = { 0, 0 }, .extent = context.shadow_extent };
+
+		vkCmdSetViewport(fd.command_buffer, 0, 1, &shadowViewport);
+		vkCmdSetScissor(fd.command_buffer, 0, 1, &shadowScissor);
+
+		// Сдвиг глубины растеризатора: постоянная и наклонная составляющие.
+		// Сдвиг отодвигает записанную глубину от источника, чтобы
+		// поверхность не затеняла сама себя.
+		vkCmdSetDepthBias(fd.command_buffer, state.shadowRasterBias, 0.0f,
+		                  state.shadowRasterSlopeBias);
+
+		vkCmdBindPipeline(fd.command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, shadowPipeline);
+
+		vkCmdBindDescriptorSets(fd.command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS,
+		                        shadowPipelineLayout, 0, 1, &sceneDescriptorSet, 0, nullptr);
+
+		auto drawShadowItems = [&](const std::vector<DrawItem>& items) {
+			for (const DrawItem& item : items) {
+				const uint32_t dynamicOffset = static_cast<uint32_t>(item.slot * modelSlotStride);
+
+				const VkDescriptorSet* set = item.material != nullptr
+				                             ? &item.material->descriptorSet
+				                             : &fallbackMaterialSet;
+
+				vkCmdBindDescriptorSets(fd.command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS,
+				                        shadowPipelineLayout, 1, 1, set, 1, &dynamicOffset);
+
+				vkCmdBindVertexBuffers(fd.command_buffer, 0, 1, &item.mesh->buffer.buffer,
+				                       &vertexOffset);
+				vkCmdDraw(fd.command_buffer, item.mesh->vertexCount, 1, 0, 0);
+			}
+		};
+
+		drawShadowItems(litItems);
+		drawShadowItems(pictureItems);
+
+		graphics::internal::endShadowPass(fd.command_buffer);
+	}
+
+	// ---- Основной проход ----
 	const VkClearValue clears[2] = {
 		{ .color = { { 0.04f, 0.05f, 0.07f, 1.0f } } },
 		{ .depthStencil = { .depth = 1.0f, .stencil = 0 } },
@@ -2690,11 +3039,6 @@ void render(const graphics::internal::FrameData& fd) {
 	vkCmdBindDescriptorSets(fd.command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelineLayout,
 	                         0, 1, &sceneDescriptorSet, 0, nullptr);
 
-	const VkDeviceSize vertexOffset = 0;
-
-	// Счётчик слотов общего буфера моделей: каждому объекту — свой слот.
-	uint32_t slot = 0;
-
 	// Push-константы анаглифного эффекта картины: включение, время, сила и
 	// пульсация смещения глаз. Свойства моделей остаются в uniform-буфере.
 	const GpuEffectPush effectPush{
@@ -2721,26 +3065,9 @@ void render(const graphics::internal::FrameData& fd) {
 		}
 
 		for (const DrawItem& item : items) {
-			if (slot >= maxModelSlots) {
-				break;
-			}
-
-			const GpuModelBlock modelBlock{
-				.model = item.model,
-				.normalMatrix = glm::mat4(
-					glm::transpose(glm::inverse(glm::mat3(item.model)))
-				),
-				.albedo = item.albedo,
-				.specular = item.specular
-			};
-
 			// Смещение в динамическом дескрипторе измеряется в байтах и должно
 			// быть кратно минимальному выравниванию uniform-буфера.
-			const uint32_t dynamicOffset = static_cast<uint32_t>(slot * modelSlotStride);
-
-			std::memcpy(static_cast<char*>(modelUniformBuffer.mapped) +
-			                static_cast<size_t>(dynamicOffset),
-			            &modelBlock, sizeof(modelBlock));
+			const uint32_t dynamicOffset = static_cast<uint32_t>(item.slot * modelSlotStride);
 
 			// У каждого материала свой набор дескрипторов: динамический
 			// uniform-буфер свойств и кортеж изображение-сэмплер. Смещение
@@ -2755,8 +3082,6 @@ void render(const graphics::internal::FrameData& fd) {
 			vkCmdBindVertexBuffers(fd.command_buffer, 0, 1, &item.mesh->buffer.buffer,
 			                       &vertexOffset);
 			vkCmdDraw(fd.command_buffer, item.mesh->vertexCount, 1, 0, 0);
-
-			++slot;
 		}
 	};
 

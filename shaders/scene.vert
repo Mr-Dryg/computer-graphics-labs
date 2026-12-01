@@ -13,6 +13,10 @@ layout(set = 0, binding = 0) uniform SceneBlock {
 	vec4 directionalColor;
 	// x — число точечных источников, y — число прожекторных.
 	vec4 lightCounts;
+	// Матрица вида-проекции солнца: вид из LookAt, проекция ортографическая.
+	mat4 lightViewProjection;
+	// x — размер текселя карты теней, y — сдвиг глубины в шейдере.
+	vec4 shadowParams;
 } sceneBlock;
 
 // Набор дескрипторов 1 — данные конкретной модели.
@@ -26,6 +30,9 @@ layout(set = 1, binding = 0) uniform ModelBlock {
 layout(location = 0) out vec3 worldPosition;
 layout(location = 1) out vec3 worldNormal;
 layout(location = 2) out vec2 outUV;
+// Позиция во фрагменте в пространстве источника света: по ней берётся
+// значение из карты теней.
+layout(location = 3) out vec4 lightSpacePosition;
 
 void main() {
 	vec4 worldPos = modelBlock.model * vec4(inPosition, 1.0);
@@ -33,6 +40,7 @@ void main() {
 	worldPosition = worldPos.xyz;
 	worldNormal = normalize((modelBlock.normalMatrix * vec4(inNormal, 0.0)).xyz);
 	outUV = inUV;
+	lightSpacePosition = sceneBlock.lightViewProjection * worldPos;
 
 	gl_Position = sceneBlock.viewProjection * worldPos;
 }

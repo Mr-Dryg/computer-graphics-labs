@@ -3,6 +3,7 @@
 layout(location = 0) in vec3 worldPosition;
 layout(location = 1) in vec3 worldNormal;
 layout(location = 2) in vec2 inUV;
+layout(location = 3) in vec4 lightSpacePosition;
 
 // Точечный источник: xyz — позиция, w — радиус действия;
 // rgb — цвет, w — интенсивность.
@@ -28,6 +29,10 @@ layout(set = 0, binding = 0) uniform SceneBlock {
 	vec4 directionalColor;
 	// x — число точечных источников, y — число прожекторных.
 	vec4 lightCounts;
+	// Матрица вида-проекции солнца: вид из LookAt, проекция ортографическая.
+	mat4 lightViewProjection;
+	// x — размер текселя карты теней, y — сдвиг глубины в шейдере.
+	vec4 shadowParams;
 } sceneBlock;
 
 // Storage-буферы: число элементов задаётся данными, а не константой
@@ -51,7 +56,59 @@ layout(set = 1, binding = 0) uniform ModelBlock {
 // в наборе дескрипторов модели рядом с uniform-буфером свойств.
 layout(set = 1, binding = 1) uniform sampler2D albedoTexture;
 
+// Карта теней: изображение глубины с точки зрения солнца и сэмплер
+// сравнения (compareOp = «меньше»). Сэмплер возвращает результат сравнения
+// глубины фрагмента с глубиной карты, то есть коэффициент затенения.
+layout(set = 0, binding = 3) uniform sampler2DShadow shadowMap;
+
 layout(location = 0) out vec4 outColor;
+
+// Коэффициент затенения от направленного источника: 0 — в тени, 1 — освещён.
+// Сэмплер сравнения с линейной фильтрацией даёт мягкую границу (PCF 2x2),
+// а обход соседних текселей расширяет фильтр до 3x3.
+float shadowFactor(vec3 normal, vec3 lightDir) {
+	// Карта теней отключена из интерфейса: направленный свет не затеняется.
+	if (sceneBlock.shadowParams.w < 0.5) {
+		return 1.0;
+	}
+
+	// Перспективное деление: ортографическая проекция даёт w = 1, но деление
+	// сохраняет корректность при смене матрицы.
+	const vec3 projected = lightSpacePosition.xyz / lightSpacePosition.w;
+
+	// Из NDC [-1, 1] в текстурные координаты [0, 1]. Ось Y в Vulkan
+	// направлена вниз, поэтому её знак меняется.
+	const vec2 uv = vec2(projected.x * 0.5 + 0.5, projected.y * 0.5 + 0.5);
+
+	// Фрагменты вне ортографической области не затеняются.
+	if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0 || projected.z > 1.0) {
+		return 1.0;
+	}
+
+	// Грани, отвёрнутые от солнца, не могут быть освещены: тень не нужна.
+	const float nDotL = max(dot(normal, lightDir), 0.0);
+	if (nDotL <= 0.0) {
+		return 1.0;
+	}
+
+	// Сдвиг глубины: сдвигаем сравниваемую глубину к источнику, чтобы
+	// поверхность не затеняла сама себя из-за ошибок дискретизации.
+	const float depth = projected.z - sceneBlock.shadowParams.y;
+
+	// Размер текселя карты теней: шаг обхода соседних текселей.
+	const float texel = sceneBlock.shadowParams.x;
+
+	float sum = 0.0;
+
+	for (int y = -1; y <= 1; ++y) {
+		for (int x = -1; x <= 1; ++x) {
+			const vec2 offset = vec2(float(x), float(y)) * texel;
+			sum += texture(shadowMap, vec3(uv + offset, depth));
+		}
+	}
+
+	return sum / 9.0;
+}
 
 // Затухание по закону обратных квадратов с мягким срезом у границы радиуса.
 float attenuation(float distanceToLight, float range) {
@@ -91,12 +148,18 @@ void main() {
 	vec3 color = sceneBlock.ambientColor.rgb * sceneBlock.ambientColor.a * albedo;
 
 	// Направленный источник: затухания нет, направление задано сценой.
+	// Карта теней гасит только вклад направленного источника: точечные и
+	// прожекторные источники в карту не попадают.
 	{
-		const vec3 lightDir = normalize(-sceneBlock.directionalDirection.xyz);
+		// directionalDirection задан к источнику, то есть это и есть
+		// направление от поверхности к солнцу.
+		const vec3 lightDir = normalize(sceneBlock.directionalDirection.xyz);
 		const vec3 lightColor = sceneBlock.directionalColor.rgb * sceneBlock.directionalDirection.w;
 
+		const float shadow = shadowFactor(normal, lightDir);
+
 		color += blinnPhong(normal, viewDir, lightDir, lightColor, albedo,
-		                    specularColor * sceneBlock.directionalColor.a, shininess);
+		                    specularColor * sceneBlock.directionalColor.a, shininess) * shadow;
 	}
 
 	// Точечные источники: затухание по закону обратных квадратов.

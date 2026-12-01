@@ -43,6 +43,9 @@ VkImage vk_image_depth_buffer;
 VmaAllocation vma_allocation_depth_buffer;
 VkImageView vk_image_view_depth_buffer;
 
+// Размер карты теней в пикселях: квадратная, не зависит от размера окна.
+constexpr uint32_t shadow_map_size = 2048;
+
 std::vector<VkFramebuffer> vk_framebuffers;
 
 VkSemaphore vk_semaphore_image_available;
@@ -57,6 +60,29 @@ VkRenderPass vk_imgui_render_pass;
 std::vector<VkFramebuffer> vk_imgui_framebuffers;
 VkCommandPool vk_imgui_command_pool;
 VkCommandBuffer vk_imgui_command_buffer;
+
+// Формат карты теней: только глубина, без трафарета. Такой формат
+// сэмплируется как sampler2DShadow без дополнительных преобразований.
+VkFormat selectShadowFormat(VkPhysicalDevice physical_device) {
+	const VkFormat candidates[] = {
+		VK_FORMAT_D32_SFLOAT,
+		VK_FORMAT_D16_UNORM,
+	};
+
+	for (VkFormat format : candidates) {
+		VkFormatProperties properties{};
+		vkGetPhysicalDeviceFormatProperties(physical_device, format, &properties);
+
+		const VkFormatFeatureFlags required = VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT |
+		                                      VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT;
+
+		if ((properties.optimalTilingFeatures & required) == required) {
+			return format;
+		}
+	}
+
+	return VK_FORMAT_UNDEFINED;
+}
 
 VkFormat selectDepthFormat(VkPhysicalDevice physical_device) {
 	// Prefer the original format and preserve stencil support in the fallback.
@@ -383,6 +409,169 @@ bool rebuildSwapchain(uint32_t width, uint32_t height) {
 	return true;
 }
 
+// Создание карты теней: изображение глубины, представление и сэмплер
+// сравнения. Изображение создаётся один раз: его размер не зависит от
+// размера окна.
+bool createShadowResources() {
+	const VkImageCreateInfo shadow_image = {
+		.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+		.imageType = VK_IMAGE_TYPE_2D,
+		.format = context.shadow_format,
+		.extent = { context.shadow_extent.width, context.shadow_extent.height, 1 },
+		.mipLevels = 1,
+		.arrayLayers = 1,
+		.samples = VK_SAMPLE_COUNT_1_BIT,
+		.tiling = VK_IMAGE_TILING_OPTIMAL,
+		// Изображение служит вложением глубины при динамическом рендеринге
+		// и читается шейдером как sampler2DShadow.
+		.usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+		.sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+		.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+	};
+
+	const VmaAllocationCreateInfo shadow_allocation = {
+		.usage = VMA_MEMORY_USAGE_AUTO,
+	};
+
+	if (vmaCreateImage(context.allocator, &shadow_image, &shadow_allocation,
+	                   &context.shadow_image, &context.shadow_allocation,
+	                   nullptr) != VK_SUCCESS) {
+		std::cerr << "Failed to create Vulkan image for the shadow map\n";
+		return false;
+	}
+
+	const VkImageViewCreateInfo shadow_view = {
+		.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+		.image = context.shadow_image,
+		.viewType = VK_IMAGE_VIEW_TYPE_2D,
+		.format = context.shadow_format,
+		.subresourceRange = {
+			.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT,
+			.baseMipLevel = 0,
+			.levelCount = 1,
+			.baseArrayLayer = 0,
+			.layerCount = 1,
+		},
+	};
+
+	if (vkCreateImageView(context.device, &shadow_view, nullptr,
+	                      &context.shadow_image_view) != VK_SUCCESS) {
+		std::cerr << "Failed to create Vulkan image view for the shadow map\n";
+		return false;
+	}
+
+	// Сэмплер сравнения: аппаратное сравнение глубины с оператором «меньше».
+	// Линейная фильтрация вместе со сравнением даёт бесплатный PCF 2x2.
+	// За границей карты возвращается 1.0 (белый цвет), поэтому области вне
+	// ортографической проекции не затеняются.
+	const VkSamplerCreateInfo shadow_sampler = {
+		.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+		.magFilter = VK_FILTER_LINEAR,
+		.minFilter = VK_FILTER_LINEAR,
+		.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST,
+		.addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER,
+		.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER,
+		.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER,
+		.compareEnable = VK_TRUE,
+		.compareOp = VK_COMPARE_OP_LESS,
+		.minLod = 0.0f,
+		.maxLod = 0.0f,
+		.borderColor = VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE,
+	};
+
+	if (vkCreateSampler(context.device, &shadow_sampler, nullptr,
+	                    &context.shadow_sampler) != VK_SUCCESS) {
+		std::cerr << "Failed to create Vulkan sampler for the shadow map\n";
+		return false;
+	}
+
+	// Начальный переход в layout шейдерного чтения: дескриптор набора сцены
+	// ссылается на изображение с этим layout, а первый проход карты теней
+	// ожидает именно его.
+	const VkCommandPoolCreateInfo pool_info = {
+		.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+		.flags = VK_COMMAND_POOL_CREATE_TRANSIENT_BIT,
+		.queueFamilyIndex = context.graphics_queue_index,
+	};
+
+	VkCommandPool pool = VK_NULL_HANDLE;
+	if (vkCreateCommandPool(context.device, &pool_info, nullptr, &pool) != VK_SUCCESS) {
+		std::cerr << "Failed to create command pool for the shadow map transition\n";
+		return false;
+	}
+
+	const VkCommandBufferAllocateInfo alloc_info = {
+		.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+		.commandPool = pool,
+		.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+		.commandBufferCount = 1,
+	};
+
+	VkCommandBuffer command_buffer = VK_NULL_HANDLE;
+	vkAllocateCommandBuffers(context.device, &alloc_info, &command_buffer);
+
+	const VkCommandBufferBeginInfo begin_info = {
+		.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+		.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+	};
+	vkBeginCommandBuffer(command_buffer, &begin_info);
+
+	const VkImageMemoryBarrier barrier = {
+		.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+		.srcAccessMask = 0,
+		.dstAccessMask = VK_ACCESS_SHADER_READ_BIT,
+		.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+		.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+		.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+		.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+		.image = context.shadow_image,
+		.subresourceRange = {
+			.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT,
+			.baseMipLevel = 0,
+			.levelCount = 1,
+			.baseArrayLayer = 0,
+			.layerCount = 1,
+		},
+	};
+
+	vkCmdPipelineBarrier(command_buffer, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+	                     VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, nullptr, 0, nullptr,
+	                     1, &barrier);
+
+	vkEndCommandBuffer(command_buffer);
+
+	const VkSubmitInfo submit_info = {
+		.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+		.commandBufferCount = 1,
+		.pCommandBuffers = &command_buffer,
+	};
+
+	vkQueueSubmit(context.graphics_queue, 1, &submit_info, VK_NULL_HANDLE);
+	vkQueueWaitIdle(context.graphics_queue);
+
+	vkDestroyCommandPool(context.device, pool, nullptr);
+
+	return true;
+}
+
+void destroyShadowResources() {
+	if (context.shadow_sampler != VK_NULL_HANDLE) {
+		vkDestroySampler(context.device, context.shadow_sampler, nullptr);
+		context.shadow_sampler = VK_NULL_HANDLE;
+	}
+
+	if (context.shadow_image_view != VK_NULL_HANDLE) {
+		vkDestroyImageView(context.device, context.shadow_image_view, nullptr);
+		context.shadow_image_view = VK_NULL_HANDLE;
+	}
+
+	if (context.shadow_image != VK_NULL_HANDLE) {
+		vmaDestroyImage(context.allocator, context.shadow_image, context.shadow_allocation);
+		context.shadow_image = VK_NULL_HANDLE;
+		context.shadow_allocation = VmaAllocation{};
+	}
+}
+
 } // namespace
 
 Context context;
@@ -390,7 +579,7 @@ Context context;
 bool initialize(GLFWwindow* const window) {
 	vkb::InstanceBuilder ib;
 
-	auto ibr = ib.require_api_version(VK_MAKE_VERSION(1, 1, 0))
+	auto ibr = ib.require_api_version(VK_MAKE_VERSION(1, 3, 0))
 				 .request_validation_layers()
 				 .build();
 
@@ -407,8 +596,16 @@ bool initialize(GLFWwindow* const window) {
 
 	vkb::PhysicalDeviceSelector pds(vkb_instance, vk_surface);
 
+	// Динамический рендеринг — основная возможность Vulkan 1.3: конвейер
+	// карты теней создаётся без VkRenderPass и VkFramebuffer.
+	VkPhysicalDeviceVulkan13Features features13 = {
+		.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
+		.dynamicRendering = VK_TRUE,
+	};
+
 	auto pds_result = pds.prefer_gpu_device_type(vkb::PreferredDeviceType::discrete)
 						 .require_present()
+						 .set_required_features_13(features13)
 						 .select();
 	if (!pds_result) {
 		std::cerr << pds_result.error().message() << '\n';
@@ -423,8 +620,18 @@ bool initialize(GLFWwindow* const window) {
 		return false;
 	}
 
+	context.shadow_format = selectShadowFormat(vkb_physical_device.physical_device);
+	if (context.shadow_format == VK_FORMAT_UNDEFINED) {
+		std::cerr << "No supported shadow map depth format found\n";
+		return false;
+	}
+
+	context.shadow_extent = { shadow_map_size, shadow_map_size };
+
 	vkb::DeviceBuilder db(vkb_physical_device);
 
+	// Возможности, затребованные селектором (включая dynamicRendering),
+	// vk-bootstrap сам добавляет в pNext цепочки VkDeviceCreateInfo.
 	auto db_result = db.build();
 	if (!db_result) {
 		std::cerr << db_result.error().message() << '\n';
@@ -674,11 +881,18 @@ bool initialize(GLFWwindow* const window) {
 		return false;
 	}
 
+	if (!createShadowResources()) {
+		std::cerr << "Failed to create shadow map resources\n";
+		return false;
+	}
+
 	return true;
 }
 
 void shutdown() {
 	vkQueueWaitIdle(context.graphics_queue);
+
+	destroyShadowResources();
 
 	ImGui_ImplVulkan_Shutdown();
 
@@ -760,8 +974,83 @@ retry_acquire:
 	};
 }
 
-void submitAndPresent() {
-	drawImGUI();
+void beginShadowPass(VkCommandBuffer command_buffer) {
+	// Переход изображения карты теней в layout вложения глубины. Предыдущий
+	// кадр читал его как текстуру, поэтому барьер ждёт завершения чтения.
+	const VkImageMemoryBarrier toAttachment{
+		.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+		.srcAccessMask = VK_ACCESS_SHADER_READ_BIT,
+		.dstAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+		.oldLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+		.newLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
+		.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+		.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+		.image = context.shadow_image,
+		.subresourceRange = {
+			.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT,
+			.baseMipLevel = 0,
+			.levelCount = 1,
+			.baseArrayLayer = 0,
+			.layerCount = 1
+		}
+	};
+
+	vkCmdPipelineBarrier(command_buffer, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+	                     VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT, 0, 0, nullptr, 0,
+	                     nullptr, 1, &toAttachment);
+
+	// Динамический рендеринг: вместо VkRenderPass и VkFramebuffer
+	// описывается единственное вложение глубины.
+	const VkRenderingAttachmentInfo depthAttachment{
+		.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+		.imageView = context.shadow_image_view,
+		.imageLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
+		.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+		.storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+		.clearValue = { .depthStencil = { .depth = 1.0f, .stencil = 0 } }
+	};
+
+	const VkRenderingInfo renderingInfo{
+		.sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+		.renderArea = { .offset = { 0, 0 }, .extent = context.shadow_extent },
+		.layerCount = 1,
+		.colorAttachmentCount = 0,
+		.pColorAttachments = nullptr,
+		.pDepthAttachment = &depthAttachment
+	};
+
+	vkCmdBeginRendering(command_buffer, &renderingInfo);
+}
+
+void endShadowPass(VkCommandBuffer command_buffer) {
+	vkCmdEndRendering(command_buffer);
+
+	// Переход в layout шейдерного чтения: основной проход сэмплирует карту
+	// теней как sampler2DShadow.
+	const VkImageMemoryBarrier toShaderRead{
+		.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+		.srcAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+		.dstAccessMask = VK_ACCESS_SHADER_READ_BIT,
+		.oldLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
+		.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+		.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+		.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+		.image = context.shadow_image,
+		.subresourceRange = {
+			.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT,
+			.baseMipLevel = 0,
+			.levelCount = 1,
+			.baseArrayLayer = 0,
+			.layerCount = 1
+		}
+	};
+
+	vkCmdPipelineBarrier(command_buffer, VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
+	                     VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, nullptr, 0, nullptr,
+	                     1, &toShaderRead);
+}
+
+void submitAndPresent() {	drawImGUI();
 
 	const VkPipelineStageFlags stage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
 	const VkCommandBuffer command_buffers[] = {
